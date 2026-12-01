@@ -20,12 +20,15 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 namespace ingine::model {
 namespace {
@@ -40,6 +43,96 @@ const RuntimeOptions& without_spec(const RuntimeOptions& options) {
   if (options.spec) throw std::invalid_argument("make_generator over given weights: spec needs the model directory");
   return options;
 }
+
+// 128-bit content + vision-preprocess identity hash for host RAM image-embedding LRU cache (Strata #6780).
+struct ImageEmbedKey {
+  std::uint64_t a = 0, b = 0;
+  bool operator==(const ImageEmbedKey& o) const = default;
+};
+struct ImageEmbedKeyHash {
+  std::size_t operator()(const ImageEmbedKey& k) const noexcept {
+    return std::size_t(k.a ^ (k.b * 0x9E3779B97F4A7C15ull));
+  }
+};
+
+ImageEmbedKey image_embed_key(const PromptImage& img) {
+  std::uint64_t h1 = 14695981039346656037ull;
+  std::uint64_t h2 = 0x6A09E667F3BCC909ull;
+  auto mix_word = [&](std::uint64_t w) {
+    h2 ^= w * 0x9E3779B97F4A7C15ull;
+    h2 = ((h2 << 31) | (h2 >> 33)) * 0xBF58476D1CE4E5B9ull;
+  };
+  auto mix_bytes = [&](const void* p, std::size_t n) {
+    const auto* bytes = static_cast<const std::uint8_t*>(p);
+    for (std::size_t i = 0; i < n; ++i) {
+      h1 ^= bytes[i];
+      h1 *= 1099511628211ull;
+    }
+  };
+  // Include preprocess identity (tile geometry + hidden dim + RGB shape) so incompatible outputs never collide.
+  const std::uint32_t meta[4] = {1u, std::uint32_t(img.height), std::uint32_t(img.width), std::uint32_t(VISION_OUT)};
+  mix_bytes(meta, sizeof(meta));
+  mix_word((std::uint64_t(meta[0]) << 32) | meta[3]);
+  mix_word((std::uint64_t(meta[1]) << 32) | meta[2]);
+  const std::uint8_t* rgb = img.rgb->data();
+  const std::size_t n = img.rgb->size();
+  mix_bytes(rgb, n);
+  for (std::size_t i = 0; i < n; i += 8) {
+    std::uint64_t w = 0;
+    std::memcpy(&w, rgb + i, std::min<std::size_t>(8, n - i));
+    mix_word(w);
+  }
+  mix_word(std::uint64_t(n));
+  h2 ^= h2 >> 29;
+  h2 *= 0xBF58476D1CE4E5B9ull;
+  h2 ^= h2 >> 32;
+  return ImageEmbedKey{h1, h2};
+}
+
+// Byte-capped host RAM LRU cache for encoded vision embeddings (BF16 [tokens, HIDDEN]).
+// Bounded by INGINE_IMAGE_EMBED_CACHE_MB (default 512 MiB; 0 disables). Zero GPU VRAM cost.
+class ImageEmbedCache {
+ public:
+  ImageEmbedCache() {
+    const char* e = std::getenv("INGINE_IMAGE_EMBED_CACHE_MB");
+    const long mb = e ? std::atol(e) : 512;
+    cap_ = mb > 0 ? std::size_t(mb) * 1024 * 1024 : 0;
+  }
+
+  bool enabled() const noexcept { return cap_ > 0; }
+  bool fits(std::size_t bytes) const noexcept { return cap_ > 0 && bytes <= cap_; }
+
+  std::shared_ptr<const std::vector<std::uint16_t>> get(const ImageEmbedKey& k) {
+    auto it = map_.find(k);
+    if (it == map_.end()) return nullptr;
+    it->second.tick = ++tick_;
+    return it->second.emb;
+  }
+
+  void put(const ImageEmbedKey& k, std::shared_ptr<const std::vector<std::uint16_t>> emb) {
+    if (!emb) return;
+    const std::size_t bytes = emb->size() * sizeof(std::uint16_t);
+    if (cap_ == 0 || bytes > cap_ || map_.contains(k)) return;
+    while (used_ + bytes > cap_ && !map_.empty()) {
+      auto old = map_.begin();
+      for (auto it = map_.begin(); it != map_.end(); ++it)
+        if (it->second.tick < old->second.tick) old = it;
+      used_ -= old->second.emb->size() * sizeof(std::uint16_t);
+      map_.erase(old);
+    }
+    map_.emplace(k, Entry{std::move(emb), ++tick_});
+    used_ += bytes;
+  }
+
+ private:
+  struct Entry {
+    std::shared_ptr<const std::vector<std::uint16_t>> emb;
+    std::uint64_t tick = 0;
+  };
+  std::unordered_map<ImageEmbedKey, Entry, ImageEmbedKeyHash> map_;
+  std::size_t cap_ = 0, used_ = 0;
+  std::uint64_t tick_ = 0;
+};
 
 class EngineGenerator final : public Generator {
  public:
@@ -328,6 +421,7 @@ class EngineGenerator final : public Generator {
     struct Encoded {
       const PromptImage* image;
       DeviceBuffer rows;  // bf16 [>= tokens, HIDDEN]
+      std::shared_ptr<const std::vector<std::uint16_t>> host_keepalive;
     };
     std::deque<Encoded> encoded;  // images whose rows the chunks still need (or were queued to read)
     std::size_t next_image = 0;
@@ -345,14 +439,31 @@ class EngineGenerator final : public Generator {
       for (; next_image < images.size() && std::size_t(images[next_image].pos) < s + std::size_t(T); ++next_image) {
         const PromptImage& image = images[next_image];
         const auto t = std::chrono::steady_clock::now();
-        DeviceBuffer out = vision_->encode(image.rgb->data(), image.height, image.width);
-        // encode() returns with the stream idle: the rows of images that ended before this chunk have been read
-        while (!encoded.empty() && std::size_t(encoded.front().image->pos + encoded.front().image->tokens()) <= s) {
-          encoded.pop_front();
+        const std::size_t embed_elems = std::size_t(image.tokens()) * HIDDEN;
+        const std::size_t embed_bytes = embed_elems * sizeof(std::uint16_t);
+        const ImageEmbedKey key = image_embed_cache_.enabled() ? image_embed_key(image) : ImageEmbedKey{};
+        if (auto cached = image_embed_cache_.enabled() ? image_embed_cache_.get(key) : nullptr;
+            cached && cached->size() == embed_elems) {
+          DeviceBuffer out(embed_bytes);
+          CUDA_CHECK(cudaMemcpyAsync(out.p, cached->data(), embed_bytes, cudaMemcpyHostToDevice, stream));
+          encoded.push_back(Encoded{&image, std::move(out), std::move(cached)});
+          stats.vision_seconds += seconds_since(t);
+          ++stats.images_cached;
+        } else {
+          DeviceBuffer out = vision_->encode(image.rgb->data(), image.height, image.width);
+          // encode() returns with the stream idle: the rows of images that ended before this chunk have been read
+          while (!encoded.empty() && std::size_t(encoded.front().image->pos + encoded.front().image->tokens()) <= s) {
+            encoded.pop_front();
+          }
+          if (image_embed_cache_.fits(embed_bytes)) {
+            auto host_emb = std::make_shared<std::vector<std::uint16_t>>(embed_elems);
+            CUDA_CHECK(cudaMemcpy(host_emb->data(), out.p, embed_bytes, cudaMemcpyDeviceToHost));
+            image_embed_cache_.put(key, std::move(host_emb));
+          }
+          encoded.push_back(Encoded{&image, std::move(out), nullptr});
+          stats.vision_seconds += seconds_since(t);
+          ++stats.images_encoded;
         }
-        encoded.push_back(Encoded{&image, std::move(out)});
-        stats.vision_seconds += seconds_since(t);
-        ++stats.images_encoded;
       }
       rows.clear();
       for (const Encoded& e : encoded) {
@@ -606,6 +717,7 @@ class EngineGenerator final : public Generator {
   std::unique_ptr<DFlash2> flash_;  // declared before spec_: the loop holds a pointer to it
   std::unique_ptr<SpecLoop> spec_;
   std::unique_ptr<VisionEncoder> vision_;  // image input (RuntimeOptions::vision)
+  ImageEmbedCache image_embed_cache_;      // host RAM LRU cache for encoded vision rows
   DeviceBuffer chunk_tokens_, logits_, token_, taps_;
   PinnedHostBuffer host_token_;
   // prompt checkpoint (save_checkpoint) and the prompt it holds (empty: none)
