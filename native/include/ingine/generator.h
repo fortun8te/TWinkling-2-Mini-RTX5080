@@ -54,12 +54,14 @@ enum class Reuse {
   Extend,      // the prompt extends the tokens in the state (previous prompt + processed generated tokens)
   Checkpoint,  // restored the checkpoint taken after the previous prompt's prefill (a prefix of this prompt)
   Parked,      // restored a parked conversation's checkpoint (a prefix of this prompt; RuntimeOptions::park_mb)
+  Prefix,      // restored a shared-prefix snapshot (RuntimeOptions::prefix_cache_mb): a prefix another prompt had
 };
 inline const char* to_string(Reuse reuse) {
   switch (reuse) {
     case Reuse::Extend: return "extend";
     case Reuse::Checkpoint: return "checkpoint";
     case Reuse::Parked: return "parked";
+    case Reuse::Prefix: return "prefix";
     default: return "none";
   }
 }
@@ -114,6 +116,10 @@ struct RuntimeOptions {
   int park_mb = -1;
   // Optional host-backed checkpoint budget. A positive value uses host RAM in place of device parking.
   int park_host_mb = 0;
+  // Shared-prefix snapshots (pinned host RAM, MiB; 0: off): the state at a few positions of recent prompts (every
+  // 4096 tokens up to 16K, and where a prompt stops matching a recent one), so a new prompt that starts the same
+  // way (agents sharing a system prompt and tool list) prefills only from the longest such prefix. Main and riders.
+  int prefix_cache_mb = 0;
   // Image input: load the vision tower (636 MB of the checkpoint, resident) and accept prompts with images.
   bool vision = false;
   // RTX 5080 port. embed_host: the token embedding table (0.93 GB BF16) stays in mapped pinned host memory;

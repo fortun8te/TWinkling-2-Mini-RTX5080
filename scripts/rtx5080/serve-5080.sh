@@ -60,6 +60,7 @@ args+=(--batch-slots "${TWINKLING_BATCH_SLOTS:-${INGINE_BATCH_SLOTS:-$slots_defa
 if [[ -n "${TWINKLING_SLOT_CTX:-}" ]]; then args+=(--slot-ctx "$TWINKLING_SLOT_CTX"); fi
 if [[ "${TWINKLING_PREFILL_OVERLAP:-$overlap}" == 1 ]]; then args+=(--prefill-overlap); fi
 if [[ -n "${TWINKLING_PARK_HOST_MIB:-}" ]]; then args+=(--park-host-mb "$TWINKLING_PARK_HOST_MIB"); fi
+if [[ -n "${TWINKLING_PREFIX_CACHE_MIB:-}" ]]; then args+=(--prefix-cache-mb "$TWINKLING_PREFIX_CACHE_MIB"); fi
 if [[ "$profile" == 64k && -r "$model/inkling-2-mini-abliterated.safetensors" ]]; then
   args+=(--ablation "$model/inkling-2-mini-abliterated.safetensors" --model-id inkling-2-mini-abliterated)
 fi

@@ -5,10 +5,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace ingine {
@@ -119,13 +122,41 @@ TieredBuffer::TieredBuffer(std::size_t bytes, std::size_t device_bytes) {
       const CUmemAllocationProp p = prop(true);
       chunk_dev_.assign((size_ - dev_) / g, 0);
       chunk_host_.assign(chunk_dev_.size(), 0);
-      for (std::size_t i = 0; i < chunk_host_.size(); ++i) {
-        CUmemGenericAllocationHandle h = 0;
-        check(d.mem_create(&h, g, &p, 0), "cuMemCreate (host)");
-        chunk_host_[i] = h;
-        check(d.map(va + dev_ + i * g, g, 0, h, 0), "cuMemMap (host)");
-        check(d.set_access(va + dev_ + i * g, g, &a, 1), "cuMemSetAccess (host)");
-      }
+      // v4: the chunks are created by several threads (each driver call is a round trip to the host under WSL2;
+      // ~1,700 chunks x 3 calls made model loading take seconds). INGINE_TIER_THREADS=1 restores the serial loop.
+      const int threads = [] {
+        const char* e = std::getenv("INGINE_TIER_THREADS");
+        return std::clamp(e ? std::atoi(e) : 8, 1, 32);
+      }();
+      const std::size_t n = chunk_host_.size();
+      std::atomic<std::size_t> next{0};
+      std::atomic<bool> failed{false};
+      std::string error;
+      std::mutex error_mutex;
+      auto work = [&] {
+        for (std::size_t i; !failed.load(std::memory_order_relaxed) && (i = next.fetch_add(1)) < n;) {
+          try {
+            CUmemGenericAllocationHandle h = 0;
+            check(d.mem_create(&h, g, &p, 0), "cuMemCreate (host)");
+            chunk_host_[i] = h;
+            check(d.map(va + dev_ + i * g, g, 0, h, 0), "cuMemMap (host)");
+            check(d.set_access(va + dev_ + i * g, g, &a, 1), "cuMemSetAccess (host)");
+          } catch (const std::exception& ex) {
+            std::lock_guard lock(error_mutex);
+            if (!failed.exchange(true)) error = ex.what();
+          }
+        }
+      };
+      const int ctx_device = current_device();
+      std::vector<std::thread> pool;
+      for (int t = 1; t < std::min<int>(threads, int(std::max<std::size_t>(n / 16, 1))); ++t)
+        pool.emplace_back([&, ctx_device] {
+          cudaSetDevice(ctx_device);
+          work();
+        });
+      work();
+      for (std::thread& t : pool) t.join();
+      if (failed) throw std::runtime_error(error);
     }
   } catch (...) {
     release();

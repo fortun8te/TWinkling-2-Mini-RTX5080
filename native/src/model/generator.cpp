@@ -28,6 +28,7 @@
 #include <deque>
 #include <fstream>
 #include <iterator>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -198,7 +199,16 @@ class EngineGenerator final : public Generator {
     checkpoint_logits_ = checkpoint_drafter_ + (drafter_ ? carved(drafter_->checkpoint_bytes()) : 0);
     checkpoint_ = std::make_unique<PinnedHostBuffer>(checkpoint_logits_ + logits_.bytes);
     // the vision tower's weights are resident: loaded before short-slot, extra lend and park budgets are measured
-    if (options.vision) vision_ = std::make_unique<VisionEncoder>(options.model_dir, rt_.stream());
+    if (options.vision) {
+      // v4: the tower waits in pinned host RAM between images (INGINE_VISION_ON_DEMAND=0 keeps it resident); the
+      // expert tier fills the VRAM it leaves and gives it back when an image needs encoding
+      const char* e = std::getenv("INGINE_VISION_ON_DEMAND");
+      const bool on_demand = !e || std::atoi(e) != 0;
+      vision_ = std::make_unique<VisionEncoder>(options.model_dir, rt_.stream(), on_demand);
+      if (on_demand)
+        spdlog::info("vision tower on demand: {:.0f} MiB in host RAM, mapped while images are encoded",
+                     double(vision_->acquire_bytes()) / 1048576.0);
+    }
     CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
     const std::size_t unmapped_elastic_kv = [&] {
       if (!rt_.state().elastic()) return std::size_t{0};
@@ -221,7 +231,7 @@ class EngineGenerator final : public Generator {
     const std::size_t safety_reserve = [&] {
       const char* res_env = std::getenv("INGINE_LEND_RESERVE_MIB");
       const std::size_t base =
-          (res_env ? std::size_t(std::max(0, std::atoi(res_env))) : std::size_t(vision_ ? 704 : 256)) << 20;
+          (res_env ? std::size_t(std::max(0, std::atoi(res_env))) : std::size_t(vision_ && !vision_->on_demand() ? 704 : 256)) << 20;
       return base + unmapped_elastic_kv;
     }();
     const std::size_t wsl_wddm_slack = is_wsl ? (std::size_t{640} << 20) : std::size_t{0};
@@ -281,6 +291,14 @@ class EngineGenerator final : public Generator {
       park_budget_ = std::min<std::size_t>(3072, std::max<std::size_t>(free >> 20, 4096) - 4096) << 20;
     } else {
       park_budget_ = std::size_t(options.park_mb) << 20;
+    }
+    prefix_budget_ = std::size_t(std::max(0, options.prefix_cache_mb)) << 20;
+    if (prefix_budget_ > 0) {
+      ring_bytes_ = carved(ring_snapshot_bytes(rt_.state()));
+      row_bytes_ = full_row_bytes(rt_.state());
+      if (prefix_budget_ < 4 * ring_bytes_) prefix_budget_ = 0;
+      spdlog::info("prefix cache: {:.0f} MiB host RAM ({:.0f} MiB per snapshot + {:.1f} KiB per cached position)",
+                   double(prefix_budget_) / 1048576.0, double(ring_bytes_) / 1048576.0, double(row_bytes_) / 1024.0);
     }
     // parked conversations are best-effort: a device allocation that fails releases them and retries
     if (options.park_host_mb == 0) release_hook_ = add_release_hook([this] { return release_parked(); });
@@ -409,6 +427,16 @@ class EngineGenerator final : public Generator {
     s.stats.prompt_tokens = n;
     s.stats.reuse = Reuse::None;
     s.t_prefill_start = std::chrono::steady_clock::now();
+    if (prefix_budget_ > 0) {
+      if (const PrefixHit hit = find_prefix(prompt, kPrefixMinGain)) {
+        restore_prefix(rt_.rider_state(slot), hit, rt_.stream());
+        s.prefill_pos = hit.pos;
+        s.stats.reuse = Reuse::Prefix;
+        s.stats.reused_tokens = hit.pos;
+      }
+      s.snap_targets = snapshot_targets(prompt, s.prefill_pos);
+      note_recent(prompt);
+    }
     r = std::move(s);
     slot_owner_[std::size_t(slot)] = id;
     return true;
@@ -431,7 +459,9 @@ class EngineGenerator final : public Generator {
     const int n = int(s.prompt.size());
     try {
       const int chunk = std::clamp(max_chunk, std::min(16, options_.prefill_chunk), options_.prefill_chunk);
-      const int T = std::min(chunk, n - s.prefill_pos);
+      int T = std::min(chunk, n - s.prefill_pos);
+      const int target = next_target(s.snap_targets, s.prefill_pos);
+      if (target > 0 && target < s.prefill_pos + T) T = target - s.prefill_pos;
       rt_.vacate_prefill_lend();
       prefiller_.sync_transfer_after_stream(stream);
       CUDA_CHECK(cudaMemcpyAsync(chunk_tokens_.p, s.prompt.data() + s.prefill_pos, std::size_t(T) * sizeof(std::int32_t),
@@ -440,6 +470,7 @@ class EngineGenerator final : public Generator {
       prefiller_.run(rt_.rider_state(s.slot), static_cast<const std::int32_t*>(chunk_tokens_.p), T, s.prefill_pos,
                      last ? static_cast<float*>(rider_logits_.p) : nullptr, nullptr, {});
       s.prefill_pos += T;
+      if (target > 0 && s.prefill_pos == target) save_prefix(rt_.rider_state(s.slot), s.prompt, target, s.snap_targets.back());
       if (!last) {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         return res;
@@ -528,6 +559,7 @@ class EngineGenerator final : public Generator {
     std::int32_t pending_tok = 0;
     bool prefill_done = false, finished = false, clipped = false;
     std::vector<std::int32_t> pending_out;  // emitted, not yet taken
+    std::vector<int> snap_targets;          // prefix snapshot positions its prefill still passes (ascending)
   };
 
   static constexpr int kRiderReserve = 1024;  // rows a rider's prompt leaves for its answer (mapped as it decodes)
@@ -782,6 +814,7 @@ class EngineGenerator final : public Generator {
     checkpoint_ids_.clear();
     if (drafter_) drafter_->reset();  // stream-ordered; CUDA failures abort (CUDA_CHECK)
     if (flash_) flash_->reset();
+    if (vision_) vision_->release_weights();
   }
 
   // Plain decoding after the prefill of n tokens (logits in logits_): the token at position p is sampled on
@@ -867,8 +900,29 @@ class EngineGenerator final : public Generator {
     const bool checkpoint = !use_flash && !extend && !checkpoint_ids_.empty() && checkpoint_ids_.size() <= n &&
                             std::equal(checkpoint_ids_.begin(), checkpoint_ids_.end(), ids.begin());
     Parked* parked = use_flash ? nullptr : find_parked(ids, extend ? prev.size() : checkpoint ? checkpoint_ids_.size() : 0);
+    const std::size_t reuse_len = parked ? parked->ids.size() : extend ? prev.size() : checkpoint ? checkpoint_ids_.size() : 0;
+    const PrefixHit hit =
+        (!use_flash && prefix_budget_ > 0) ? find_prefix(ids, int(reuse_len) + kPrefixMinGain) : PrefixHit{};
     std::size_t start = 0;
-    if (parked) {
+    if (hit) {
+      park_live();
+      reset_state(st, stream);
+      if (st.elastic()) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        st.shrink_full_rows(std::max<int>(int(n) + 8 + kMainStep, st.length));
+      }
+      if (drafter_) drafter_->reset();
+      if (flash_) flash_->reset();
+      tokens_in_state_.clear();
+      checkpoint_ids_.clear();
+      restore_prefix(st, hit, stream);
+      start = std::size_t(hit.pos);
+      stats.reuse = Reuse::Prefix;
+      if (drafter_) {  // the drafter's shortlist knows the prompt tail it would have noted
+        const std::size_t tail_start = n > 6144 ? n - 6144 : 0;
+        if (start > tail_start) drafter_->note_tokens(ids.subspan(tail_start, start - tail_start));
+      }
+    } else if (parked) {
       // parking the live conversation may move the parked list (never evicting the one to restore)
       const std::vector<std::int32_t> keep = parked->ids;
       park_live(&keep);
@@ -897,6 +951,11 @@ class EngineGenerator final : public Generator {
       stats.reuse = Reuse::None;
     }
     st.length = int(start);  // decode steps advance the state without its host-side length
+    std::vector<int> targets;
+    if (!use_flash && prefix_budget_ > 0) {
+      targets = snapshot_targets(ids, int(start));
+      note_recent(ids);
+    }
     if (on_prefill_start) on_prefill_start(int(start), int(n));
     const std::size_t chunk = std::size_t(options_.prefill_chunk);
     const std::size_t yield_chunk = std::size_t(read_yield_chunk());
@@ -925,7 +984,9 @@ class EngineGenerator final : public Generator {
       }
       const bool want_yield = !riders_.empty() && should_yield_prefill && should_yield_prefill(int(n - s));
       const std::size_t step_chunk = want_yield ? yield_chunk : chunk;
-      const int T = int(std::min(step_chunk, n - s));
+      int T = int(std::min(step_chunk, n - s));
+      const int target = next_target(targets, int(s));
+      if (target > 0 && target < int(s) + T) T = target - int(s);
       const auto t_chunk = std::chrono::steady_clock::now();
       for (; next_image < images.size() && std::size_t(images[next_image].pos) < s + std::size_t(T); ++next_image) {
         const PromptImage& image = images[next_image];
@@ -941,6 +1002,14 @@ class EngineGenerator final : public Generator {
           stats.vision_seconds += seconds_since(t);
           ++stats.images_cached;
         } else {
+          if (vision_->on_demand()) {  // room for the tower, its workspace and the rows: experts and riders give way
+            const std::size_t need = vision_->acquire_bytes() + vision_->workspace_bytes(image.height, image.width) +
+                                     embed_bytes + (std::size_t(64) << 20);
+            const std::size_t keep = std::size_t(std::max(0, options_.vram_floor_mib)) << 20;
+            if (tier_enabled_) rt_.tier_release(need, keep);
+            while (vram_free_bytes() < need + keep && preempt_rider()) {
+            }
+          }
           DeviceBuffer out = vision_->encode(image.rgb->data(), image.height, image.width);
           // encode() returns with the stream idle: the rows of images that ended before this chunk have been read
           while (!encoded.empty() && std::size_t(encoded.front().image->pos + encoded.front().image->tokens()) <= s) {
@@ -1008,6 +1077,7 @@ class EngineGenerator final : public Generator {
         flash_->commit(need_flash_chunk ? static_cast<const __nv_bfloat16*>(taps_.p) : nullptr, T, int(s), false,
                        int(n));
       s = chunk_end;
+      if (target > 0 && int(s) == target) save_prefix(st, ids, target, targets.back());
       if (s < n && !riders_.empty() && should_yield_prefill && should_yield_prefill(int(n - s)) && on_prefill_yield) {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         // Any image whose tokens all precede s has already been consumed; release its buffer before yielding.
@@ -1020,6 +1090,7 @@ class EngineGenerator final : public Generator {
       }
     }
     if (!encoded.empty()) CUDA_CHECK(cudaStreamSynchronize(stream));  // queued chunks read the rows freed here
+    if (vision_) vision_->release_weights();
     tokens_in_state_.assign(ids.begin(), ids.end());
     if (!use_flash && start < n)
       save_checkpoint();
@@ -1195,6 +1266,181 @@ class EngineGenerator final : public Generator {
     tokens_in_state_ = checkpoint_ids_;
   }
 
+  // ---- shared-prefix snapshots (RuntimeOptions::prefix_cache_mb). A chain holds the full-cache rows of a token
+  // prefix in pinned host RAM and, at some of its positions, the rings and conv states there: together the exact
+  // state after those tokens, for the main state or any rider slot. Least recently used chains are evicted.
+  struct PrefixPoint {
+    int pos = 0;
+    std::unique_ptr<char, FreeHost> ring;
+  };
+  struct PrefixChain {
+    std::vector<std::int32_t> ids;  // the tokens whose rows are held: [0, ids.size())
+    std::unique_ptr<char, FreeHost> rows;
+    int stride = 0;  // rows the host buffer holds per plane
+    std::vector<PrefixPoint> points;  // ascending positions, all <= ids.size()
+    std::size_t bytes = 0;
+    std::uint64_t used = 0;
+  };
+  struct PrefixHit {
+    PrefixChain* chain = nullptr;
+    int pos = 0;
+    std::size_t point = 0;
+    explicit operator bool() const { return chain != nullptr; }
+  };
+  static constexpr int kSnapEvery = 4096;     // automatic snapshot positions: every kSnapEvery tokens up to ...
+  static constexpr int kSnapAutoMax = 16384;  // ... this position
+  static constexpr int kSnapMin = 2048;       // shorter shared prefixes are not worth a snapshot
+  static constexpr int kPrefixMinGain = 1024; // restore only when it skips at least this many tokens more
+  static constexpr std::size_t kRecentPrompts = 16, kRecentTokens = 65536;
+
+  static std::size_t common_prefix(std::span<const std::int32_t> a, std::span<const std::int32_t> b) {
+    const std::size_t m = std::min(a.size(), b.size());
+    return std::size_t(std::mismatch(a.begin(), a.begin() + std::ptrdiff_t(m), b.begin()).first - a.begin());
+  }
+
+  // The longest snapshot of a prefix of `ids` that leaves at least one token to prefill, if beyond `min_pos`.
+  PrefixHit find_prefix(std::span<const std::int32_t> ids, int min_pos) {
+    PrefixHit best;
+    for (PrefixChain& c : chains_) {
+      const std::size_t l = std::min(common_prefix(c.ids, ids), ids.size() - 1);
+      for (std::size_t i = c.points.size(); i-- > 0;) {
+        const int pos = c.points[i].pos;
+        if (std::size_t(pos) <= l) {
+          if (pos > min_pos && pos > best.pos) best = PrefixHit{&c, pos, i};
+          break;
+        }
+      }
+    }
+    if (best) best.chain->used = ++clock_;
+    return best;
+  }
+
+  void restore_prefix(State& st, const PrefixHit& hit, cudaStream_t stream) {
+    restore_ring_snapshot(st, hit.chain->points[hit.point].ring.get(), stream);
+    copy_full_rows(st, hit.chain->rows.get(), hit.chain->stride, 0, hit.pos, false, stream);
+    st.length = hit.pos;
+  }
+
+  void note_recent(std::span<const std::int32_t> ids) {
+    const std::size_t m = std::min(ids.size(), kRecentTokens);
+    for (auto& r : recent_)
+      if (r.size() == m && std::equal(r.begin(), r.end(), ids.begin())) return;
+    recent_.emplace_back(ids.begin(), ids.begin() + std::ptrdiff_t(m));
+    if (recent_.size() > kRecentPrompts) recent_.pop_front();
+  }
+
+  // Snapshot positions a prefill of `ids` from `start` passes (ascending): every kSnapEvery tokens up to
+  // kSnapAutoMax, and where `ids` stops matching a recent prompt; not those a chain already holds for `ids`.
+  std::vector<int> snapshot_targets(std::span<const std::int32_t> ids, int start) const {
+    std::vector<int> t;
+    const int n = int(ids.size());
+    if (n <= kSnapMin) return t;
+    for (int p = kSnapEvery; p <= std::min(kSnapAutoMax, n - 1); p += kSnapEvery) t.push_back(p);
+    std::size_t shared = 0;
+    for (const auto& r : recent_) shared = std::max(shared, common_prefix(r, ids));
+    static const bool lcp_targets = [] {  // INGINE_PREFIX_LCP=0: only the chunk-aligned automatic positions (tests)
+      const char* e = std::getenv("INGINE_PREFIX_LCP");
+      return !e || std::atoi(e) != 0;
+    }();
+    if (lcp_targets && shared >= std::size_t(kSnapMin) && shared < std::size_t(n) && shared < kRecentTokens)
+      t.push_back(int(shared));
+    std::sort(t.begin(), t.end());
+    t.erase(std::unique(t.begin(), t.end()), t.end());
+    std::erase_if(t, [&](int p) {
+      if (p <= start) return true;
+      for (const PrefixChain& c : chains_)
+        if (common_prefix(c.ids, ids) >= std::size_t(p))
+          for (const PrefixPoint& q : c.points)
+            if (q.pos == p) return true;
+      return false;
+    });
+    return t;
+  }
+
+  static int next_target(const std::vector<int>& targets, int pos) {
+    for (int t : targets)
+      if (t > pos) return t;
+    return 0;
+  }
+
+  // Drops least recently used chains (never `keep`) until `need` more bytes fit the budget; false if they cannot.
+  // Their ring snapshots go back to the pool (the next snapshots reuse the pinned blocks).
+  bool make_prefix_room(std::size_t need, const PrefixChain* keep) {
+    if (need > prefix_budget_) return false;
+    bool synced = false;
+    while (prefix_used_ + need > prefix_budget_) {
+      auto lru = chains_.end();
+      for (auto it = chains_.begin(); it != chains_.end(); ++it)
+        if (&*it != keep && (lru == chains_.end() || it->used < lru->used)) lru = it;
+      if (lru == chains_.end()) return false;
+      if (!synced) CUDA_CHECK(cudaStreamSynchronize(rt_.stream())), synced = true;  // queued copies may read it
+      prefix_used_ -= lru->bytes;
+      for (PrefixPoint& q : lru->points)
+        if (ring_pool_.size() < 4) ring_pool_.push_back(std::move(q.ring));
+      chains_.erase(lru);
+    }
+    return true;
+  }
+
+  std::unique_ptr<char, FreeHost> ring_block() {
+    if (!ring_pool_.empty()) {
+      auto b = std::move(ring_pool_.back());
+      ring_pool_.pop_back();
+      return b;
+    }
+    return pinned(ring_bytes_);
+  }
+
+  static std::unique_ptr<char, FreeHost> pinned(std::size_t bytes) {
+    void* p = nullptr;
+    if (cudaHostAlloc(&p, bytes, cudaHostAllocDefault) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return nullptr;
+    }
+    return std::unique_ptr<char, FreeHost>(static_cast<char*>(p));
+  }
+
+  // The state `st` holds `ids[0, pos)` (stream-ordered): keep a snapshot there. `plan` is the furthest position
+  // this prefill will snapshot (sizes a new chain's rows). Best effort: no room or memory skips it.
+  void save_prefix(State& st, std::span<const std::int32_t> ids, int pos, int plan) {
+    try {
+      const cudaStream_t stream = rt_.stream();
+      PrefixChain* chain = nullptr;
+      for (PrefixChain& c : chains_)
+        if (c.ids.size() <= std::size_t(pos) && c.stride >= pos && common_prefix(c.ids, ids) >= c.ids.size() &&
+            (!chain || c.ids.size() > chain->ids.size()))
+          chain = &c;
+      if (!chain) {
+        const int stride = (std::max(pos, plan) + kSnapEvery - 1) / kSnapEvery * kSnapEvery;
+        const std::size_t rows_bytes = row_bytes_ * std::size_t(stride);
+        if (!make_prefix_room(rows_bytes + ring_bytes_, nullptr)) return;
+        auto rows = pinned(rows_bytes);
+        if (!rows) return;
+        PrefixChain c;
+        c.rows = std::move(rows);
+        c.stride = stride;
+        c.bytes = rows_bytes;
+        prefix_used_ += rows_bytes;
+        chains_.push_back(std::move(c));
+        chain = &chains_.back();
+      } else if (!make_prefix_room(ring_bytes_, chain)) {
+        return;
+      }
+      chain->used = ++clock_;
+      auto ring = ring_block();
+      if (!ring) return;
+      const int have = int(chain->ids.size());
+      copy_full_rows(st, chain->rows.get(), chain->stride, have, pos, true, stream);
+      save_ring_snapshot(st, ring.get(), stream);
+      chain->ids.assign(ids.begin(), ids.begin() + pos);
+      chain->points.push_back(PrefixPoint{pos, std::move(ring)});
+      chain->bytes += ring_bytes_;
+      prefix_used_ += ring_bytes_;
+    } catch (const std::exception& e) {
+      spdlog::warn("prefix snapshot at {} skipped: {}", pos, e.what());
+    }
+  }
+
   static std::size_t carved(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
   // engine._sample with a host synchronisation (the speculative loop's first anchor): argmax at
@@ -1238,6 +1484,10 @@ class EngineGenerator final : public Generator {
   std::vector<std::int32_t> checkpoint_ids_;
   std::vector<std::int32_t> tokens_in_state_;
   std::vector<Parked> parked_;
+  std::list<PrefixChain> chains_;  // shared-prefix snapshots (stable addresses)
+  std::vector<std::unique_ptr<char, FreeHost>> ring_pool_;  // pinned ring blocks of evicted snapshots
+  std::deque<std::vector<std::int32_t>> recent_;  // the first tokens of recent prompts
+  std::size_t prefix_budget_ = 0, prefix_used_ = 0, ring_bytes_ = 0, row_bytes_ = 0;
   std::size_t park_budget_ = 0;  // bytes
   std::uint64_t clock_ = 0;      // last use of a parked conversation
   bool parking_ = false;         // park_live is allocating

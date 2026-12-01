@@ -69,6 +69,14 @@ std::vector<float> host_f32(const SafetensorsModel& m, const std::string& name) 
   return out;
 }
 
+// load profile (seconds): device allocations, tiered (VRAM + host) expert ranges
+double g_alloc_s = 0, g_tier_s = 0;
+struct Timed {
+  double& acc;
+  std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+  ~Timed() { acc += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
+};
+
 class Loader {
  public:
   Loader(const SafetensorsModel& m, DeviceUploader& up, cudaStream_t stream, std::vector<DeviceBuffer>& storage,
@@ -88,6 +96,7 @@ class Loader {
       base = alloc(std::size_t(eb) * keep + 16);
     } else {
       if (tiered_ == nullptr) throw std::logic_error("Loader::experts: no tiered storage");
+      Timed t{g_tier_s};
       tiered_->emplace_back(std::size_t(eb) * keep, std::size_t(eb) * hot);
       base = tiered_->back().data();
     }
@@ -105,6 +114,7 @@ class Loader {
   std::vector<TieredBuffer>* tiered() const { return tiered_; }
 
   void* alloc(std::size_t bytes) {
+    Timed t{g_alloc_s};
     storage_.emplace_back(bytes);
     return storage_.back().p;
   }
@@ -146,13 +156,19 @@ class Loader {
 
   void flush() {
     if (pending_.empty()) return;
-    upload_reads_ += up_.upload(pending_, stream_).read_calls;
+    const auto t0 = std::chrono::steady_clock::now();
+    const UploadStats st = up_.upload(pending_, stream_);
+    upload_reads_ += st.read_calls;
+    upload_bytes_ += st.bytes;
+    upload_seconds_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     pending_.clear();
   }
 
   const SafetensorsModel& model() const { return m_; }
   cudaStream_t stream() const { return stream_; }
   std::size_t upload_reads() const { return upload_reads_; }
+  std::uint64_t upload_bytes() const { return upload_bytes_; }
+  double upload_seconds() const { return upload_seconds_; }
 
  private:
   void queue_experts_impl(const SafetensorsRef& ref, const std::array<int, EXPERTS>& order, int keep, void* dst) {
@@ -178,6 +194,8 @@ class Loader {
   std::vector<TieredBuffer>* tiered_;
   std::vector<UploadRequest> pending_;
   std::size_t upload_reads_ = 0;
+  std::uint64_t upload_bytes_ = 0;
+  double upload_seconds_ = 0;
 };
 
 bool pack_scales_enabled() {
@@ -536,6 +554,7 @@ Layer load_layer_into(Loader& ld, int l, ExpertFormat fmt, bool dense_fp8, const
           dst = ld.alloc(packed_bytes + 16);
         } else {
           if (ld.tiered() == nullptr) throw std::logic_error("finalize_scale: no tiered storage");
+          Timed t{g_tier_s};
           ld.tiered()->emplace_back(packed_bytes + 16, std::size_t(plan.hot) * packed_eb);
           dst = ld.tiered()->back().data();
         }
@@ -743,6 +762,10 @@ Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t str
                ms(ready - start), ms(indexed - start), ms(layers_ready - indexed),
                ms(embeddings_ready - layers_ready), ms(ready - embeddings_ready),
                ld.upload_reads() + head_reads);
+  spdlog::info("weight uploads: {:.2f} GiB in {:.2f} s ({:.1f} GB/s); device allocations {:.2f} s ({} buffers), "
+               "tiered expert ranges {:.2f} s ({})", double(ld.upload_bytes()) / 1073741824.0, ld.upload_seconds(),
+               ld.upload_seconds() > 0 ? double(ld.upload_bytes()) / ld.upload_seconds() / 1e9 : 0.0, g_alloc_s,
+               w.storage.size(), g_tier_s, w.tiered.size());
   return w;
 }
 

@@ -61,6 +61,14 @@ void slot_map(State& st, int rows, cudaStream_t stream);
 void slot_unmap(State& st);
 // dst (mapped for `rows`) = src: rings, positions, conv states and the full caches' rows [0, rows). Stream-ordered.
 void slot_copy(State& dst, const State& src, int rows, cudaStream_t stream);
+// Prefix snapshots of any State (the main one or a rider slot): its rings, ring positions and conv states (the
+// same bytes for every State of one model), and rows of its full caches in a host layout of 2 * NUM_FULL_VISITS
+// planes (keys, then values) of `stride` rows each. Stream-ordered copies; the host side may be pinned or mapped.
+std::size_t ring_snapshot_bytes(const State& st);
+void save_ring_snapshot(const State& st, void* dst, cudaStream_t stream);
+void restore_ring_snapshot(State& st, const void* src, cudaStream_t stream);
+std::size_t full_row_bytes(const State& st);  // one position across every full visit (keys and values)
+void copy_full_rows(State& st, void* host, int stride, int begin, int end, bool to_host, cudaStream_t stream);
 Buffers make_buffers(int m);
 Buffers alias_buffers(const Buffers& base, int m);
 

@@ -70,7 +70,7 @@ int main(int argc, char** argv) {
   int port = 8003, max_ctx = 65536, max_queue = 4, max_model_len = 0, park_mb = -1, prefill_chunk = 3072;
   int short_slot_ctx = -1, read_yield_chunk = -1, read_yield_share = -1;
   int batch_slots = -1, slot_ctx = -1, vram_floor_mib = -1;
-  int park_host_mb = 0;
+  int park_host_mb = 0, prefix_cache_mb = 0;
   bool embed_host = false;
   int prefill_stage_mib = 0;
   std::string expert_plan;
@@ -115,6 +115,10 @@ int main(int argc, char** argv) {
             &park_mb);
   ap.option("--park-host-mb", "", "pinned host RAM (MiB) for displaced conversation checkpoints (0: off)",
             &park_host_mb);
+  ap.option("--prefix-cache-mb", "",
+            "pinned host RAM (MiB) for shared-prefix snapshots: prompts that start like a recent one prefill only "
+            "the rest (0: off)",
+            &prefix_cache_mb);
   ap.option("--prefill-chunk", "", "tokens per prefill chunk (1..4096; larger chunks use more scratch)",
             &prefill_chunk);
   ap.option("--batch-slots", "",
@@ -246,6 +250,7 @@ int main(int argc, char** argv) {
       options.spec_threshold = float(spec_threshold);
       options.park_mb = park_mb;
       options.park_host_mb = park_host_mb;
+      options.prefix_cache_mb = std::max(0, prefix_cache_mb);
       options.vision = !no_vision;
       options.prefill_chunk = prefill_chunk;
       options.embed_host = embed_host;

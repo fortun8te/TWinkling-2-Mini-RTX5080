@@ -304,6 +304,51 @@ void Runtime::restore_checkpoint(const void* src) {
   }
 }
 
+std::size_t ring_snapshot_bytes(const State& st) {
+  std::size_t n = 0;
+  for (const Tensor* t : checkpoint_tensors(st)) n += carved(t->bytes());
+  return n;
+}
+
+void save_ring_snapshot(const State& st, void* dst, cudaStream_t stream) {
+  char* p = static_cast<char*>(dst);
+  for (const Tensor* t : checkpoint_tensors(st)) {
+    CUDA_CHECK(cudaMemcpyAsync(p, t->data, t->bytes(), cudaMemcpyDefault, stream));
+    p += carved(t->bytes());
+  }
+}
+
+void restore_ring_snapshot(State& st, const void* src, cudaStream_t stream) {
+  const char* p = static_cast<const char*>(src);
+  for (const Tensor* t : checkpoint_tensors(st)) {
+    CUDA_CHECK(cudaMemcpyAsync(t->data, p, t->bytes(), cudaMemcpyDefault, stream));
+    p += carved(t->bytes());
+  }
+}
+
+std::size_t full_row_bytes(const State& st) {
+  return (st.k_full_at(0).bytes() + st.v_full_at(0).bytes()) / std::size_t(st.max_ctx) * NUM_FULL_VISITS;
+}
+
+void copy_full_rows(State& st, void* host, int stride, int begin, int end, bool to_host, cudaStream_t stream) {
+  if (end <= begin) return;
+  if (begin < 0 || end > stride || end > st.max_ctx) throw std::invalid_argument("copy_full_rows: rows out of range");
+  if (!to_host && st.elastic()) st.ensure_full_rows(end);
+  char* h = static_cast<char*>(host);
+  for (bool value : {false, true}) {
+    for (int i = 0; i < NUM_FULL_VISITS; ++i) {
+      const Tensor t = value ? st.v_full_at(i) : st.k_full_at(i);
+      const std::size_t row = t.bytes() / std::size_t(st.max_ctx);
+      char* dev = static_cast<char*>(t.data) + row * std::size_t(begin);
+      char* hp = h + row * std::size_t(begin);
+      const std::size_t bytes = row * std::size_t(end - begin);
+      if (to_host) CUDA_CHECK(cudaMemcpyAsync(hp, dev, bytes, cudaMemcpyDeviceToHost, stream));
+      else CUDA_CHECK(cudaMemcpyAsync(dev, hp, bytes, cudaMemcpyHostToDevice, stream));
+      h += row * std::size_t(stride);
+    }
+  }
+}
+
 std::size_t Runtime::full_rows_bytes(int n) const {
   if (n < 0 || n > options_.max_ctx)
     throw std::invalid_argument("full_rows_bytes: n = " + std::to_string(n) + " outside [0, max_ctx = " +

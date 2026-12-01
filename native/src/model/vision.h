@@ -9,6 +9,7 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/vmm.h"
 #include "kernels/prefill/prefill.h"
 
 #include <cuda_bf16.h>
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <vector>
 
 namespace ingine::model {
@@ -50,14 +52,29 @@ struct VisionWeights {
   const __nv_bfloat16* proj_out = nullptr;  // [2304, 4096]
   const float* inv_freq = nullptr;          // [16] rotary frequencies
   std::size_t bytes = 0;                    // device memory held
+  // On-demand towers (VisionEncoder(.., on_demand)): every tensor lives in one VMM range with a stable address,
+  // so the pointers above stay valid while its pages are unmapped and the weights wait in pinned host RAM.
+  GrowableBuffer arena;
+  std::size_t arena_used = 0;
 };
 
 // Reads model.visual.* from the checkpoint in model_dir; returns once the weights are on the device.
-VisionWeights load_vision_weights(const std::filesystem::path& model_dir, cudaStream_t stream);
+VisionWeights load_vision_weights(const std::filesystem::path& model_dir, cudaStream_t stream, bool arena = false);
 
 class VisionEncoder {
  public:
-  VisionEncoder(const std::filesystem::path& model_dir, cudaStream_t stream);
+  // on_demand: the weights stay in pinned host RAM and are mapped into VRAM only around encode() calls
+  // (acquire_weights / release_weights), freeing ~0.6 GB of VRAM for experts between images.
+  VisionEncoder(const std::filesystem::path& model_dir, cudaStream_t stream, bool on_demand = false);
+
+  bool on_demand() const { return on_demand_; }
+  bool weights_resident() const { return !on_demand_ || resident_; }
+  // VRAM the weights need when not resident (0 when they are).
+  std::size_t acquire_bytes() const { return weights_resident() ? 0 : weights_.arena_used; }
+  // Maps the weights and copies them in (stream-ordered; the stream is idle when it returns). No-op if resident.
+  void acquire_weights();
+  // Unmaps them (synchronises the stream first). No-op unless on demand and resident.
+  void release_weights();
 
   // Embeddings of the image rgb u8 [height, width, 3] (host): bf16 [padded_tokens(N), 2304] on the device,
   // rows [0, N) for its N = ceil(height / 40) * ceil(width / 40) tokens in raster order (the rest is
@@ -79,6 +96,8 @@ class VisionEncoder {
  private:
   cudaStream_t stream_;
   VisionWeights weights_;
+  bool on_demand_ = false, resident_ = true;
+  std::unique_ptr<PinnedHostBuffer> host_copy_;
   kernels::prefill::Gemm gemm_;
   std::size_t score_bytes_ = std::size_t(256) << 20;
 };

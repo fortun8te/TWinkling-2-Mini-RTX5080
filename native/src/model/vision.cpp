@@ -24,12 +24,19 @@ int round_up(int v, int to) { return (v + to - 1) / to * to; }
 // stored in, straight from the file; vectors widened to FP32 on the host (exact).
 class Loader {
  public:
-  Loader(const SafetensorsModel& m, std::vector<DeviceBuffer>& storage, std::size_t& bytes)
-      : m_(m), storage_(storage), bytes_(bytes) {}
+  Loader(const SafetensorsModel& m, std::vector<DeviceBuffer>& storage, std::size_t& bytes,
+         GrowableBuffer* arena = nullptr, std::size_t* arena_used = nullptr)
+      : m_(m), storage_(storage), bytes_(bytes), arena_(arena), arena_used_(arena_used) {}
 
   void* alloc(std::size_t bytes) {
-    storage_.emplace_back(bytes);
     bytes_ += bytes;
+    if (arena_) {  // bump allocation in the stable range, 256-byte aligned
+      const std::size_t off = *arena_used_;
+      *arena_used_ = off + (bytes + 255) / 256 * 256;
+      arena_->grow(*arena_used_);
+      return static_cast<char*>(arena_->data()) + off;
+    }
+    storage_.emplace_back(bytes);
     return storage_.back().p;
   }
 
@@ -83,18 +90,21 @@ class Loader {
   const SafetensorsModel& m_;
   std::vector<DeviceBuffer>& storage_;
   std::size_t& bytes_;
+  GrowableBuffer* arena_ = nullptr;
+  std::size_t* arena_used_ = nullptr;
   std::vector<UploadRequest> pending_;
 };
 
 }  // namespace
 
-VisionWeights load_vision_weights(const std::filesystem::path& model_dir, cudaStream_t stream) {
+VisionWeights load_vision_weights(const std::filesystem::path& model_dir, cudaStream_t stream, bool arena) {
   const SafetensorsModel m(model_dir);
   if (!m.contains("model.visual.proj_out.weight")) {
     throw std::runtime_error("the checkpoint in " + model_dir.string() + " has no vision tower (model.visual.*)");
   }
   VisionWeights w;
-  Loader ld(m, w.storage, w.bytes);
+  if (arena) w.arena = GrowableBuffer(std::size_t(1) << 30);
+  Loader ld(m, w.storage, w.bytes, arena ? &w.arena : nullptr, arena ? &w.arena_used : nullptr);
   const std::string emb = "model.visual.backbone.embeddings.";
   w.patch_w = ld.matrix(emb + "patch_embedding.weight", H, vk::PATCH_DIM);
   w.pos = ld.f32(emb + "position_embedding", std::int64_t(vk::POS_GRID) * vk::POS_GRID * H);
@@ -139,8 +149,30 @@ VisionWeights load_vision_weights(const std::filesystem::path& model_dir, cudaSt
   return w;
 }
 
-VisionEncoder::VisionEncoder(const std::filesystem::path& model_dir, cudaStream_t stream)
-    : stream_(stream), weights_(load_vision_weights(model_dir, stream)) {}
+VisionEncoder::VisionEncoder(const std::filesystem::path& model_dir, cudaStream_t stream, bool on_demand)
+    : stream_(stream), weights_(load_vision_weights(model_dir, stream, on_demand)), on_demand_(on_demand) {
+  if (!on_demand_) return;
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  host_copy_ = std::make_unique<PinnedHostBuffer>(weights_.arena_used);
+  CUDA_CHECK(cudaMemcpy(host_copy_->data(), weights_.arena.data(), weights_.arena_used, cudaMemcpyDeviceToHost));
+  release_weights();
+}
+
+void VisionEncoder::acquire_weights() {
+  if (weights_resident()) return;
+  weights_.arena.grow(weights_.arena_used);
+  CUDA_CHECK(cudaMemcpyAsync(weights_.arena.data(), host_copy_->data(), weights_.arena_used, cudaMemcpyHostToDevice,
+                             stream_));
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  resident_ = true;
+}
+
+void VisionEncoder::release_weights() {
+  if (!on_demand_ || !resident_) return;
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  weights_.arena.rollback(0);
+  resident_ = false;
+}
 
 namespace {
 
@@ -190,6 +222,7 @@ DeviceBuffer VisionEncoder::encode(const std::uint8_t* rgb, int height, int widt
   const Layout L = layout(height, width, score_bytes_);
   const int Sp = L.Sp;
   const cudaStream_t s = stream_;
+  acquire_weights();
   const VisionWeights& w = weights_;
 
   DeviceBuffer out(std::size_t(L.Np) * VISION_OUT * 2);
