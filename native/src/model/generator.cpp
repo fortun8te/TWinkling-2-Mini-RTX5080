@@ -25,6 +25,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -204,28 +206,49 @@ class EngineGenerator final : public Generator {
       }
       return sum;
     }();
+    // On WSL2/WDDM, cudaMemGetInfo() withholds ~700-800 MiB of desktop/WDDM budget from `free`
+    // (nvidia-smi reports ~750 MiB more free VRAM than cudaMemGetInfo). Avoid double-counting
+    // the reserve on WSL2 while still honoring explicit INGINE_LEND_RESERVE_MIB and elastic KV.
+    const bool is_wsl = [] {
+      std::ifstream f("/proc/version");
+      std::string s((std::istreambuf_iterator<char>(f)), {});
+      return s.find("microsoft") != std::string::npos || s.find("Microsoft") != std::string::npos ||
+             s.find("WSL") != std::string::npos;
+    }();
     const std::size_t safety_reserve = [&] {
       const char* res_env = std::getenv("INGINE_LEND_RESERVE_MIB");
       const std::size_t base =
           (res_env ? std::size_t(std::max(0, std::atoi(res_env))) : std::size_t(vision_ ? 704 : 256)) << 20;
       return base + unmapped_elastic_kv;
     }();
+    const std::size_t wsl_wddm_slack = is_wsl ? (std::size_t{640} << 20) : std::size_t{0};
+    std::size_t reclaimed_left = prefiller_.reclaimed_bytes();
     if (options.short_slot_ctx > 0) {
       const int req_ctx = std::min(options.short_slot_ctx, options.max_ctx);
       std::size_t free = 0, total = 0;
       CUDA_CHECK(cudaMemGetInfo(&free, &total));
       const std::size_t need = rt_.short_slot_estimate_bytes(req_ctx);
-      if (req_ctx >= 64 && free >= need + safety_reserve) {
-        rt_.enable_short_slot(req_ctx);
-        short_logits_ = DeviceBuffer(std::size_t(UNPADDED_VOCAB) * sizeof(float));
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        spdlog::info("short slot enabled: ctx={} (est {:.1f} MiB, {:.1f} MiB free remaining, yield_chunk={}, share={}%)",
-                     req_ctx, double(need) / (1024.0 * 1024.0), double(free) / (1024.0 * 1024.0),
-                     read_yield_chunk(), read_yield_share());
+      const std::size_t effective_free = free + wsl_wddm_slack;
+      const std::size_t short_reserve =
+          is_wsl && !std::getenv("INGINE_LEND_RESERVE_MIB")
+              ? (std::size_t(vision_ ? 448 : 128) << 20) + unmapped_elastic_kv
+              : safety_reserve;
+      if (req_ctx >= 64 && effective_free >= need + short_reserve) {
+        try {
+          rt_.enable_short_slot(req_ctx);
+          short_logits_ = DeviceBuffer(std::size_t(UNPADDED_VOCAB) * sizeof(float));
+          reclaimed_left = reclaimed_left > need ? reclaimed_left - need : 0;
+          CUDA_CHECK(cudaMemGetInfo(&free, &total));
+          spdlog::info("short slot enabled: ctx={} (est {:.1f} MiB, cudaMemGetInfo {:.1f} MiB free, yield_chunk={}, share={}%)",
+                       req_ctx, double(need) / (1024.0 * 1024.0), double(free) / (1024.0 * 1024.0),
+                       read_yield_chunk(), read_yield_share());
+        } catch (const std::exception& e) {
+          spdlog::warn("short slot disabled on allocation failure: {}", e.what());
+        }
       } else {
-        spdlog::warn("short slot disabled: requested ctx={} needs {:.1f} MiB + {:.1f} MiB reserve, only {:.1f} MiB free",
-                     req_ctx, double(need) / (1024.0 * 1024.0), double(safety_reserve) / (1024.0 * 1024.0),
-                     double(free) / (1024.0 * 1024.0));
+        spdlog::warn("short slot disabled: requested ctx={} needs {:.1f} MiB + {:.1f} MiB reserve, only {:.1f} MiB effective free (cuda {:.1f} MiB)",
+                     req_ctx, double(need) / (1024.0 * 1024.0), double(short_reserve) / (1024.0 * 1024.0),
+                     double(effective_free) / (1024.0 * 1024.0), double(free) / (1024.0 * 1024.0));
       }
     }
     {
@@ -243,10 +266,22 @@ class EngineGenerator final : public Generator {
           const char* e = std::getenv("INGINE_LEND_HEADROOM");
           return e && std::atoi(e) != 0;
         }();
-        const std::size_t cap = use_headroom ? need_extra : std::min(need_extra, prefiller_.reclaimed_bytes());
-        const std::size_t avail = free > safety_reserve ? free - safety_reserve : 0;
-        const std::size_t grant = std::min(cap, avail) & ~std::size_t(255);
-        if (grant >= (8u << 20)) extra_lend_ = DeviceBuffer(grant);
+        // Reclaimed prefill scratch was already budgeted in the baseline arena (0 MiB net VRAM increase).
+        std::size_t grant = (unmapped_elastic_kv == 0 || free + wsl_wddm_slack >= unmapped_elastic_kv + reclaimed_left)
+                                ? std::min(need_extra, reclaimed_left)
+                                : std::size_t{0};
+        if (use_headroom) {
+          const std::size_t avail = free > safety_reserve ? free - safety_reserve : 0;
+          grant = std::min(need_extra, std::max(grant, avail));
+        }
+        grant &= ~std::size_t(255);
+        if (grant >= (8u << 20)) {
+          try {
+            extra_lend_ = DeviceBuffer(grant);
+          } catch (const std::exception& e) {
+            spdlog::warn("permanent extra lend skipped ({:.1f} MiB): {}", double(grant) / (1024.0 * 1024.0), e.what());
+          }
+        }
       }
       rt_.setup_prefill_lend(prefiller_.lend_arena(), prefiller_.lend_arena_bytes(), extra_lend_.p, extra_lend_.bytes);
       CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
