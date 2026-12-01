@@ -9,6 +9,7 @@
 #include "kernels/moe/moe.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ingine::model {
@@ -54,6 +55,14 @@ Decoder::Decoder(const Weights& w, const Ablation& abl, State& st, bool pdl)
       lend_table_(LAYERS * sizeof(moe::ExpertLend)),
       lend_active_(sizeof(int)) {
   attn_ws_.fill(0);  // zeroed once; the kernel resets its counter itself
+  for (DeviceBuffer& ws : rider_ws_) {
+    ws = DeviceBuffer(attn::workspace_bytes(1));
+    ws.fill(0);
+  }
+  if (const char* e = std::getenv("INGINE_RIDER_ATTN_SERIAL"); e && std::atoi(e) != 0) parallel_attn_ = false;
+  if (const char* e = std::getenv("INGINE_RIDER_TC"); e && std::atoi(e) != 0) rider_tc_ = true;
+  for (cudaStream_t& s : side_) CUDA_CHECK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  for (cudaEvent_t& e : fork_join_) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   lend_table_.fill(0);
   lend_active_.fill(0);
   segments_[0] = upload_ints(proj_layout(false, true));
@@ -61,7 +70,12 @@ Decoder::Decoder(const Weights& w, const Ablation& abl, State& st, bool pdl)
   full_segments_ = upload_ints(proj_layout(true, false));
 }
 
-Decoder::~Decoder() = default;
+Decoder::~Decoder() {
+  for (cudaStream_t s : side_)
+    if (s) cudaStreamDestroy(s);
+  for (cudaEvent_t e : fork_join_)
+    if (e) cudaEventDestroy(e);
+}
 
 const std::int64_t* Decoder::block_table(const std::vector<const float*>& blocks) {
   auto it = tables_.find(blocks);
@@ -74,8 +88,27 @@ const std::int64_t* Decoder::block_table(const std::vector<const float*>& blocks
   return static_cast<const std::int64_t*>(it->second.p);
 }
 
-void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStream_t stream, int* expert_routes) {
+void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStream_t stream, int* expert_routes,
+                     const RiderRows* riders) {
   const int m = b.m;
+  // Batched decode: rows [split, m) are single rows of other sequences ("riders"), each with its own state and
+  // position. Every weight read (dense GEMVs, router, experts, head) is shared by all rows; attention runs per
+  // sequence and the two short convs (proj_conv, moe_down) continue each sequence's own conv state.
+  const int nr = riders ? riders->n : 0;
+  const int split = riders ? riders->split : m;
+  if (riders && (nr < 1 || nr > kernels::kMaxRiders || split < 0 || split + nr != m))
+    throw std::invalid_argument("Decoder::decode: rider rows must end the call");
+  for (int i = 0; i < nr; ++i)
+    if (!riders->state[i] || !riders->pos[i]) throw std::invalid_argument("Decoder::decode: rider without state");
+  auto rider_conv = [&](float* (State::*at)(int) const, int v) {
+    kernels::RiderConv rc;
+    if (riders) {
+      rc.split = split;
+      rc.n = nr;
+      for (int i = 0; i < nr; ++i) rc.state[i] = (riders->state[i]->*at)(v);
+    }
+    return rc;
+  };
   const int H = HIDDEN;
   const bool pdl = pdl_;
   const Weights& w = w_;
@@ -178,7 +211,7 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     // b.hist_k/hist_v[v] (K and V segments of proj_out) are copied by the MLP-side mix below
     attn::DecodeArgs a;
     a.proj = f32p(proj_out);
-    a.M = m;
+    a.M = split;
     a.q_scale = f32p(layer.q_scale);
     a.r_scale = f32p(layer.r_scale);
     a.rel_proj = f32p(layer.rel_proj);
@@ -213,9 +246,50 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
       a.window = WINDOW;
       a.log_scaling = false;
     }
-    attn::attn_decode(a, stream);
+    // riders' attention: each on its own side stream (concurrent graph branches; the kernels are latency-bound),
+    // joined back before proj_conv
+    const bool par = parallel_attn_ && nr > 0;
+    if (par) CUDA_CHECK(cudaEventRecord(fork_join_[0], stream));
+    if (split > 0) attn::attn_decode(a, stream);
+    for (int i = 0; i < nr; ++i) {  // each rider's row: its own caches, conv states, position and workspace
+      State* st2 = riders->state[i];
+      attn::DecodeArgs a2 = a;
+      a2.proj = f32p(proj_out) + std::size_t(split + i) * R;
+      a2.M = 1;
+      a2.tc1 = rider_tc_;  // optional: the anchor-row arithmetic of a verify call
+      a2.conv_k_state = st2->conv_k_at(v);
+      a2.conv_v_state = st2->conv_v_at(v);
+      a2.pos = riders->pos[i];
+      a2.workspace = rider_ws_[i].p;
+      a2.workspace_size = rider_ws_[i].bytes;
+      a2.out = bf16m(b.attn_out) + std::size_t(split + i) * HEADS * HEAD_DIM;
+      if (layer.full) {
+        const int fi = FULL_INDEX[v];
+        a2.k_cache = st2->k_full_at(fi).data;
+        a2.v_cache = st2->v_full_at(fi).data;
+        a2.cache_fp8 = st2->kv_fp8;
+        a2.cache_v4 = st2->kv_v4;
+        a2.cache_k4 = st2->kv_k4;
+        a2.cache_rows = st2->max_ctx;
+      } else {
+        const int ri = RING_INDEX[v];
+        a2.k_cache = st2->k_ring_at(ri).data;
+        a2.v_cache = st2->v_ring_at(ri).data;
+        a2.cache_fp8 = st2->ring_fp8;
+        a2.kpos = st2->ring_pos_at(ri);
+      }
+      if (par) {
+        CUDA_CHECK(cudaStreamWaitEvent(side_[i], fork_join_[0], 0));
+        attn::attn_decode(a2, side_[i]);
+        CUDA_CHECK(cudaEventRecord(fork_join_[1 + i], side_[i]));
+      } else {
+        attn::attn_decode(a2, stream);
+      }
+    }
+    for (int i = 0; par && i < nr; ++i) CUDA_CHECK(cudaStreamWaitEvent(stream, fork_join_[1 + i], 0));
     dense::proj_conv(bf16m(b.attn_out), m, matrix(layer.wo), f32p(layer.attn_conv), st.conv_attn_at(v), f32m(b.y),
-                     history ? f32m(b.hist_attn) + std::size_t(v) * m * H : nullptr, pdl, stream);
+                     history ? f32m(b.hist_attn) + std::size_t(v) * m * H : nullptr, pdl, stream,
+                     rider_conv(&State::conv_attn_at, v));
     // ---- MLP read: this visit's attention write, ablated, on top of hid (or a fresh block)
     std::vector<const float*> mlp_blocks = blocks;
     if (boundary) mlp_blocks.push_back(hid);
@@ -242,6 +316,7 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
                   idx, f32m(b.wts), pdl, stream);
     const Experts& ex = layer.experts;
     if (ex.gguf()) {
+      if (riders) throw std::logic_error("Decoder::decode: batched decode does not support GGUF experts");
       moe::quantize_q8_1(bf16m(b.xm), m, H, b.xq8.data, stream);
       moe::moe_up_gguf(b.xq8.data, m, idx, ex.g13_type, ex.g13, ex.g13_row, bf16m(b.act), stream);
       moe::quantize_q8_1(bf16m(b.act), m * TOP_K, INTER, b.actq8.data, stream);
@@ -260,7 +335,7 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     moe::moe_down(bf16m(b.act), m, idx, f32p(b.wts), ex.w2.data, ex.w2_scale.data,
                   f32p(ex.w2_factor), fmt, f32p(layer.mlp_conv), st.conv_mlp_at(v), f32m(b.y2),
                   history ? f32m(b.hist_mlp) + std::size_t(v) * m * H : nullptr, pdl, stream, ex.w2_scale_base, lend,
-                  lend_active);
+                  lend_active, rider_conv(&State::conv_mlp_at, v));
     prev_v = v;
   }
   // ---- final read; the same launch writes b.taps[:, 3] = b.xf

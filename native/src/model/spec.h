@@ -31,6 +31,22 @@
 
 namespace ingine::model {
 
+// Other requests decoded together with the main one (batched decode, Runtime::record_batch_step): before each
+// round `begin` may admit them (a new one's prefill runs on the stream there) and returns how many ride along in
+// this round (0..riders_max), each with its input token, position and sampler; `end` receives the token sampled
+// from each rider's row once the round completed.
+struct RiderInput {
+  std::int32_t token = 0;
+  int position = 0;
+  kernels::head::SamplingParams params{};
+  kernels::head::SamplerRng* rng = nullptr;
+};
+using RiderInputs = std::array<RiderInput, kernels::kMaxRiders>;
+struct BatchHooks {
+  std::function<int(RiderInputs&)> begin;
+  std::function<void(std::span<const std::int32_t>)> end;
+};
+
 class SpecLoop {
  public:
   // Captures the verify graph (verify_select -> switch { save_verify + decode(m) }) for `rt` and `drafter`
@@ -52,7 +68,13 @@ class SpecLoop {
   void generate(std::int32_t token, int max_new_tokens, const Sampling& sampling, kernels::head::SamplerRng& rng,
                 std::span<const std::int32_t> stop_ids,
                 const std::function<bool(std::span<const std::int32_t>)>& on_tokens, GenerateStats& stats,
-                std::vector<std::int32_t>& tokens_in_state);
+                std::vector<std::int32_t>& tokens_in_state, const BatchHooks* batch = nullptr);
+
+  // Captures the batch verify graphs (after Runtime::enable_riders). False if the runtime has no riders.
+  bool enable_batch();
+  bool has_batch() const { return !batch_verify_.empty(); }
+  // Called before each round with the cache rows it needs (elastic main caches grow on demand).
+  std::function<void(int)> on_rows;
 
  private:
   void generate_flash(std::int32_t token, int max_new_tokens, const Sampling& sampling,
@@ -72,6 +94,9 @@ class SpecLoop {
   MappedHostBuffer forced_window_;     // forced replay: int32 [8], the forced tokens after the round's anchor
   MappedHostBuffer suffix_input_;             // optional greedy lookup tokens and confidence
   GraphExec verify_, accept_, suffix_verify_, suffix_accept_, flash_verify_, flash_accept_;
+  std::vector<GraphExec> batch_verify_, batch_accept_;  // by rider count (index n - 1)
+  DeviceBuffer rider_sampled_;    // int32 [7]: the riders' sampled tokens
+  MappedHostBuffer rider_host_;   // int32 [7]: the same, for the host
   struct AcceptKey {
     bool greedy, forced;
     float temperature, top_p;

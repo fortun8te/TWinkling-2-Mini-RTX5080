@@ -18,6 +18,7 @@
 
 #include "model/model_data.h"
 #include "model/model_kernels.h"
+#include "kernels/common/riders.h"
 
 #include "core/host_memory.h"
 
@@ -50,11 +51,29 @@ Layer load_layer(const std::filesystem::path& model_dir, int l, bool dense_fp8, 
                  std::vector<DeviceBuffer>& storage);
 Ablation load_ablation(const std::filesystem::path& path);  // empty path: Ablation.none()
 State make_state(int max_ctx, bool kv_fp8, bool kv_v4 = false, bool elastic_kv = false, bool kv_k4 = false);
+// A request slot's State (batched decode riders): every tensor over VMM ranges with stable addresses, so CUDA
+// graphs capture it once. Nothing is mapped until slot_map(rows): rings and conv states (fixed size) plus the full
+// caches' first `rows` rows; it also resets the state (ring positions -1, conv states 0). slot_grow maps more rows,
+// slot_unmap returns every page. slot_bytes(rows) is what slot_map(rows) maps in total.
+State make_slot_state(int max_ctx, bool kv_fp8, bool kv_v4, bool kv_k4);
+std::size_t slot_bytes(const State& st, int rows);
+void slot_map(State& st, int rows, cudaStream_t stream);
+void slot_unmap(State& st);
+// dst (mapped for `rows`) = src: rings, positions, conv states and the full caches' rows [0, rows). Stream-ordered.
+void slot_copy(State& dst, const State& src, int rows, cudaStream_t stream);
 Buffers make_buffers(int m);
 Buffers alias_buffers(const Buffers& base, int m);
 
 // model.State.reset: ring_pos = -1, conv states = 0, length = 0 (caches keep their contents).
 void reset_state(State& state, cudaStream_t stream);
+
+// Batched decode: rows [split, split + n) of a decode call are single rows of other sequences ("riders"), each
+// with its own state and position (Decoder::decode). split == 0: no main rows.
+struct RiderRows {
+  int split = 0, n = 0;
+  std::array<State*, kernels::kMaxRiders> state{};
+  std::array<const std::int64_t*, kernels::kMaxRiders> pos{};  // int64 device: the rider's position
+};
 
 // ---- fast.FastDecoder
 class Decoder {
@@ -68,7 +87,8 @@ class Decoder {
   // logits in b.logits, taps in b.taps, conv inputs in b.hist_* when `history`. Graph capturable once it
   // ran eagerly for `b` (pointer tables are built on first use).
   // With expert_routes, the router outputs use one [NUM_VISITS, m, TOP_K] device buffer.
-  void decode(Buffers& b, const std::int64_t* pos, bool history, cudaStream_t stream, int* expert_routes = nullptr);
+  void decode(Buffers& b, const std::int64_t* pos, bool history, cudaStream_t stream, int* expert_routes = nullptr,
+              const RiderRows* riders = nullptr);
 
   void* lend_table() { return lend_table_.p; }
   int* lend_active() { return static_cast<int*>(lend_active_.p); }
@@ -81,6 +101,13 @@ class Decoder {
   State& st_;
   bool pdl_;
   DeviceBuffer attn_ws_;  // attn workspace for up to 8 rows (zeroed once)
+  std::array<DeviceBuffer, kernels::kMaxRiders> rider_ws_;  // the riders' attention workspaces
+  // riders' attention runs on side streams, concurrently with the main rows' (graph branches when captured)
+  std::array<cudaStream_t, kernels::kMaxRiders> side_{};
+  std::array<cudaEvent_t, kernels::kMaxRiders + 1> fork_join_{};
+  bool parallel_attn_ = true;
+  bool rider_tc_ = false;  // INGINE_RIDER_TC=1: riders' attention on the tensor-core path (measured no closer to
+                           // the main path's output, and slower)
   DeviceBuffer lend_table_;   // kernels::moe::ExpertLend[LAYERS]
   DeviceBuffer lend_active_;  // int32[1]: 1 while Prefiller arena holds lent cold experts
   std::map<std::vector<const float*>, DeviceBuffer> tables_;  // device pointer tables for mix
@@ -179,13 +206,14 @@ class Runtime {
   // rollback(P, commit, m) after it leaves the state as after its first `commit` rows (no-op if
   // commit == m). Uses buffers(m).hist_* (the call must run with history). Stream-ordered kernels.
   void save_verify(int P, int m);
-  void rollback(int P, int commit, int m);
+  void rollback(int P, int commit, int m, int hist_rows = 0);  // hist_rows: the call's rows (0 = m)
 
   // ---- device-selected verify widths (graph building; `stream` is a capturing stream)
   // A graph of `head` (captured; it must set the switch condition to an index into verify_widths()) followed
   // by a switch node whose branch i is `branch(verify_widths()[i])` (captured).
+  // `widths` (default verify_widths()) are the branches' widths.
   GraphExec capture_switch(const std::function<void(cudaStream_t, cudaGraphConditionalHandle)>& head,
-                           const std::function<void(cudaStream_t, int)>& branch);
+                           const std::function<void(cudaStream_t, int)>& branch, std::span<const int> widths = {});
   // Records width m's decode step, save_verify(*pos(), m) and rollback(*pos(), *accepted + 1, m) on `stream`
   // (positions and the accepted count read on the device).
   void record_step(int m, cudaStream_t stream);
@@ -206,13 +234,35 @@ class Runtime {
   void populate_prefill_lend();
   void vacate_prefill_lend();
 
-  // Optional memory-bounded 2nd short slot (Basalt #1083/#992): dedicated State + width-1 Decoder graph sharing
-  // Weights, Ablation, stream_ and width-1 Buffers (time-sliced on the worker thread; never concurrent on GPU).
-  std::size_t short_slot_estimate_bytes(int short_ctx) const;
-  void enable_short_slot(int short_ctx);
-  int short_slot_ctx() const { return short_slot_ctx_; }
-  State& short_state() { return short_state_; }
-  const float* run_short_step();
+  // ---- expert tier (v3): free VRAM holds copies of host-resident experts (TieredBuffer::promote), most valuable
+  // first, and gives them back on demand. Callers synchronise the device around fills and releases.
+  // setup_tier() orders the steps (one expert of one layer each) after setup_prefill_lend; tier_fill promotes steps
+  // while free VRAM stays above `keep_free` (at most max_steps; returns steps promoted); tier_release demotes the
+  // most recent steps until `need` bytes are free above `keep_free` (returns bytes released).
+  void setup_tier();
+  int tier_fill(std::size_t keep_free, int max_steps);
+  std::size_t tier_release(std::size_t need, std::size_t keep_free);
+  int tier_steps() const { return tier_next_; }
+  std::size_t tier_bytes() const;
+
+  // ---- batched decode: request slots ("riders") decoded one row each inside the main request's verify calls, or
+  // together without it (run_rider_step). Each slot's State is VMM-backed (make_slot_state): mapped while a
+  // request holds it. With n riders the main verify widths are batch_widths(n) = {2, 4, 8 - n} (at most 8 rows).
+  void enable_riders(int riders, int slot_ctx);
+  int riders_max() const { return int(rider_states_.size()); }
+  int slot_ctx() const { return slot_ctx_; }
+  State& rider_state(int i) { return rider_states_.at(std::size_t(i)); }
+  std::vector<int> batch_widths(int n) const;
+  // The riders' input tokens and positions (rider i: tokens[i] at positions[i]) for the next call. Stream-ordered.
+  void set_rider_inputs(int n, const std::int32_t* tokens, const int* positions);
+  // For main width m (>= 1) and n riders: the riders' tokens into rows m.., the (m + n)-row decode (history on), and
+  // the riders' logits rows copied to rider_logits() [n, V]. Captured into the batch verify branches.
+  void record_batch_step(int m, int n, cudaStream_t stream);
+  // record_rollback for the main rows of such a call.
+  void record_batch_rollback(int m, int n, const std::int32_t* accepted, cudaStream_t stream);
+  // One decode call of n riders and no main rows (graph); their logits in rider_logits(). Stream-ordered.
+  void run_rider_step(int n);
+  const float* rider_logits() const { return static_cast<const float*>(rider_logits_.p); }
 
  private:
   struct LendCopy {
@@ -222,6 +272,7 @@ class Runtime {
     bool pad_zero = false;
   };
   void init();
+  void record_rider_step(int n, cudaStream_t stream);
   void capture(int m, bool history);
   StatePtrs state_ptrs() const;
 
@@ -231,10 +282,10 @@ class Runtime {
   Ablation ablation_;
   State state_;
   std::unique_ptr<Decoder> decoder_;
-  int short_slot_ctx_ = 0;
-  State short_state_;
-  std::unique_ptr<Decoder> short_decoder_;
-  cudaGraphExec_t short_graph_ = nullptr;
+  int slot_ctx_ = 0;
+  std::vector<State> rider_states_;
+  DeviceBuffer rider_pos_, rider_tok_, rider_logits_;  // int64 [7], int32 [7], fp32 [7, V]
+  std::map<int, cudaGraphExec_t> rider_graphs_;        // rider-only calls by rider count
   DeviceBuffer pos_, token_;
   Buffers buffers_base_;
   std::map<int, Buffers> buffers_;
@@ -253,6 +304,13 @@ class Runtime {
   std::unique_ptr<PinnedHostBuffer> expert_routes_host_;
   std::vector<std::array<std::size_t, EXPERTS>> expert_host_bytes_;
   std::vector<LendCopy> lend_copies_;
+  std::array<int, LAYERS> lend_n_{};  // experts lent per layer (arena + permanent)
+  struct TierStep {
+    std::vector<std::pair<int, std::uint32_t>> chunks;  // (tiered buffer, chunk)
+  };
+  std::vector<TierStep> tier_steps_;
+  std::vector<std::vector<std::uint16_t>> tier_refs_;  // per tiered buffer, per chunk: promoted steps using it
+  int tier_next_ = 0;                                  // steps [0, tier_next_) are promoted
   int lend_total_ = 0;
   bool lend_populated_ = false;
 };

@@ -42,7 +42,39 @@ Widths verify_widths(const Runtime& rt) {
   return r;
 }
 
+Widths to_widths(std::span<const int> w) {
+  Widths r;
+  r.n = int(w.size());
+  std::copy(w.begin(), w.end(), r.w);
+  return r;
+}
+
 }  // namespace
+
+bool SpecLoop::enable_batch() {
+  if (rt_.riders_max() < 1 || flash_ || rt_.options().suffix_draft) return false;
+  rider_sampled_ = DeviceBuffer(kernels::kMaxRiders * sizeof(std::int32_t));
+  rider_sampled_.fill(0);
+  rider_host_ = MappedHostBuffer(kernels::kMaxRiders * sizeof(std::int32_t));
+  batch_verify_.clear();
+  for (int n = 1; n <= rt_.riders_max(); ++n) {
+    const std::vector<int> bw = rt_.batch_widths(n);
+    const Widths widths = to_widths(bw);
+    batch_verify_.push_back(rt_.capture_switch(
+        [&](cudaStream_t s, cudaGraphConditionalHandle h) {
+          verify_select(draft_.conf, draft_.tokens, rt_.options().spec_threshold, widths, rt_.tokens(),
+                        static_cast<std::int32_t*>(width_.p), h, s);
+        },
+        [&](cudaStream_t s, int m) {
+          rt_.record_save_verify(m, s);
+          rt_.record_batch_step(m, n, s);
+        },
+        bw));
+  }
+  accept_ = GraphExec();  // recaptured with its batch twins on the next prepare_accept
+  CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+  return true;
+}
 
 SpecLoop::SpecLoop(Runtime& rt, Drafter& drafter, DFlash2* flash)
     : rt_(rt), drafter_(drafter), flash_(flash), width_(sizeof(std::int32_t)), coupled_seed_(sizeof(std::uint64_t)),
@@ -132,6 +164,30 @@ void SpecLoop::prepare_accept(const Sampling& sampling) {
       });
   };
   accept_ = capture_accept(draft_.tokens);
+  batch_accept_.clear();
+  for (int n = 1; n <= int(batch_verify_.size()); ++n) {
+    const std::vector<int> bw = rt_.batch_widths(n);
+    const Widths pw = to_widths(bw);
+    batch_accept_.push_back(rt_.capture_switch(
+        [&](cudaStream_t s, cudaGraphConditionalHandle h) { width_select(width, pw, h, s); },
+        [&](cudaStream_t s, int m) {
+          // the main rows of the batched call: the same acceptance over its first m logits rows
+          const float* logits = static_cast<const float*>(rt_.buffers(m + n).logits.data);
+          const int nd = m - 1;
+          if (greedy) {
+            kh::argmax(logits, m, V, V, scratch.target, s);
+            kd::greedy_accept(target, draft_.tokens, nd, scratch.result, s);
+          } else {
+            kh::sampling_probs(logits, m, V, V, params, scratch.probs, s);
+            kd::sampled_accept(scratch.probs, draft_.logits, V, draft_.tokens, nd, sampling.temperature, draft_.qstats,
+                               scratch.uniforms, scratch.ws, scratch.resid, scratch.result, s);
+          }
+          rt_.record_batch_rollback(m, n, &scratch.result->accepted, s);
+          verify_publish(width, &scratch.result->accepted, greedy ? &scratch.result->next : nullptr, rt_.tokens(),
+                         record, s);
+        },
+        bw));
+  }
   flash_accept_ = GraphExec();
   if (flash_ && greedy) flash_accept_ = capture_accept(flash_->tokens());
   if (greedy && !forced && rt_.options().suffix_draft) {
@@ -144,7 +200,7 @@ void SpecLoop::prepare_accept(const Sampling& sampling) {
 void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& sampling, kh::SamplerRng& rng,
                         std::span<const std::int32_t> stop_ids,
                         const std::function<bool(std::span<const std::int32_t>)>& on_tokens, GenerateStats& stats,
-                        std::vector<std::int32_t>& tokens_in_state) {
+                        std::vector<std::int32_t>& tokens_in_state, const BatchHooks* batch_hooks) {
   if (flash_ && (sampling.temperature <= 0.f || !sampling.forced.empty())) {
     generate_flash(token, max_new_tokens, sampling, stop_ids, on_tokens, stats, tokens_in_state);
     return;
@@ -175,6 +231,7 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
   std::vector<std::int32_t> out{token};
   // the last verify call (none before the first round): its position, width and accepted drafts
   int round_P = -1, round_m = 0, round_acc = 0;
+  int round_riders = 0;
   // Per-round events are recorded only during forced replay or explicit diagnostic runs.
   const bool trace_rounds = forced || rt_.options().profile_spec;
   struct RoundEvents {
@@ -211,8 +268,10 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
       // tokens_in_state hold drafts past it: keep the verify call's first k rows (anchor + k - 1 drafts).
       const int keep = int(k) - 1;
       if (round_P >= 0 && keep < round_acc) {
-        rt_.rollback(round_P, keep + 1, round_m);
-        drafter_.commit(ptr<const __nv_bfloat16>(rt_.buffers(round_m).taps), keep + 1, round_P);
+        // a pair round's rows were laid out for round_m + 1 rows (the second sequence's row last)
+        const int rows = round_m + round_riders;
+        rt_.rollback(round_P, keep + 1, round_m, rows);
+        drafter_.commit(ptr<const __nv_bfloat16>(rt_.buffers(rows).taps), keep + 1, round_P);
         tokens_in_state.resize(tokens_in_state.size() - std::size_t(round_acc - keep));
       }
       break;
@@ -238,8 +297,22 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
       }
       if (!suffix_hit && !draft_ready) drafter_.draft(anchor, P, sampling.temperature);
     }
+    // batched decode: other requests' rows ride along with this round (a new one's prefill runs here)
+    RiderInputs riders;
+    int nr = 0;
+    if (!batch_verify_.empty() && batch_accept_.size() == batch_verify_.size() && batch_hooks && batch_hooks->begin &&
+        !suffix_hit && !lookup_enabled)
+      nr = std::clamp(batch_hooks->begin(riders), 0, int(batch_verify_.size()));
+    const bool pair = nr > 0;
+    if (on_rows) on_rows(P + kd::BLOCK);
     const std::int32_t inputs[1] = {anchor};
     rt_.set_inputs(inputs, P);
+    if (pair) {
+      std::array<std::int32_t, kernels::kMaxRiders> toks{};
+      std::array<int, kernels::kMaxRiders> poss{};
+      for (int i = 0; i < nr; ++i) toks[i] = riders[i].token, poss[i] = riders[i].position;
+      rt_.set_rider_inputs(nr, toks.data(), poss.data());
+    }
     if (forced) {  // the forced tokens after the anchor (forced[emitted - 1]); the accept graph reads them
       auto* w = static_cast<std::int32_t*>(forced_window_.data());
       for (int i = 0; i < kd::BLOCK; ++i)
@@ -250,9 +323,17 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
       record_event(0);
     }
     if (!greedy) kh::uniform(kd::GAMMA, rng, scratch.uniforms, stream);
-    (suffix_hit ? suffix_verify_ : verify_).launch(stream);
-    (suffix_hit ? suffix_accept_ : accept_).launch(stream);
+    (pair ? batch_verify_[nr - 1] : suffix_hit ? suffix_verify_ : verify_).launch(stream);
+    (pair ? batch_accept_[nr - 1] : suffix_hit ? suffix_accept_ : accept_).launch(stream);
     if (!greedy) kh::sample_from_probs(scratch.resid, 1, V, V, rng, &record_dev->next, stream);
+    if (pair) {
+      auto* sampled = static_cast<std::int32_t*>(rider_sampled_.p);
+      for (int i = 0; i < nr; ++i)
+        kh::sample(rt_.rider_logits() + std::size_t(i) * V, 1, V, V, riders[i].params, *riders[i].rng, sampled + i,
+                   stream);
+      CUDA_CHECK(cudaMemcpyAsync(rider_host_.device_ptr(), sampled, std::size_t(nr) * sizeof(std::int32_t),
+                                 cudaMemcpyDeviceToDevice, stream));
+    }
     const bool trace_experts = rt_.options().profile_experts;
     if (trace_experts) rt_.stage_expert_routes();
     CUDA_CHECK(cudaEventRecord(done_, stream));
@@ -265,18 +346,25 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
     CUDA_CHECK(cudaEventSynchronize(done_));  // the round's only host synchronisation
     VerifyRecord r;
     std::memcpy(&r, record, sizeof r);
+    if (pair) {
+      std::array<std::int32_t, kernels::kMaxRiders> got{};
+      const auto* h = static_cast<const volatile std::int32_t*>(rider_host_.data());
+      for (int i = 0; i < nr; ++i) got[i] = h[i];
+      batch_hooks->end(std::span<const std::int32_t>(got.data(), std::size_t(nr)));
+    }
     const int acc = r.accepted;
     const int commit = acc + 1;
-    if (trace_experts) rt_.count_expert_routes(r.m, commit, stats.expert_routes);
+    if (trace_experts && !pair) rt_.count_expert_routes(r.m, commit, stats.expert_routes);
     round_P = P;
     round_m = r.m;
     round_acc = acc;
+    round_riders = nr;
     if (trace_rounds) {
       int all = 0;
       while (forced && all < kd::GAMMA && std::size_t(emitted + all) < sampling.forced.size() &&
              r.drafts[all] == sampling.forced[emitted + all])
         ++all;
-      stats.spec_trace.push_back({r.m, acc, all, 0.f, 0.f});
+      stats.spec_trace.push_back({r.m + nr, acc, all, 0.f, 0.f});
     }
 
     if (draft_ready) {

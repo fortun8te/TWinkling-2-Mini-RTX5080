@@ -131,18 +131,24 @@ struct RuntimeOptions {
   bool kv_v4 = false;  // symmetric INT4 global values, requires FP8 global keys
   bool kv_k4 = false;  // symmetric INT4 global keys + values (K4/V4)
   bool elastic_kv = false;  // reserve stable global-KV addresses and map device pages as needed
-  // Cooperative chunked-prefill yielding + memory-bounded 2nd short slot (Basalt #1083/#992).
-  // short_slot_ctx == 0 (default): disabled (strict single-slot FIFO). When > 0, allocates a second
-  // bounded State + width-1 decode graph only if free VRAM exceeds a safety reserve (so 1x 256K vision
-  // never OOMs), and services eligible short text requests between chunks of a long prefill.
-  int short_slot_ctx = 0;
-  int read_yield_chunk = 512;  // chunk rows during long prefill when a short request is active or waiting
-  int read_yield_share = 25;   // % of previous long-prefill chunk wall time budgeted to the short slot (1..90)
+  // Batched decode: up to batch_slots requests at once (1 = one at a time). The first runs in the main state
+  // (max_ctx, prompt checkpoints, speculative decoding); the others ("riders", text only, prompts up to slot_ctx)
+  // each get a request slot whose caches are mapped from free VRAM when the request starts (admission waits while
+  // vram_floor_mib would not stay free) and returned when it ends. Riders decode one row each inside the main
+  // request's verify calls (one forward pass for all), or together while no main request decodes; while a long
+  // prefill runs they are served between its chunks.
+  int batch_slots = 1;
+  int slot_ctx = 32768;
+  int vram_floor_mib = 450;    // free VRAM (NVML view) admission keeps
+  int read_yield_chunk = 2048;  // chunk rows during long prefill when a rider is active or waiting
+  int read_yield_share = 25;   // % of previous long-prefill chunk wall time budgeted to the riders (1..90)
 };
 
 struct ShortStepResult {
   std::vector<std::int32_t> tokens;
   bool done = false;
+  bool idle = false;     // rider_prefill: the rider is not prefilling
+  bool clipped = false;  // done because the slot's context is full (the request wants more tokens)
   GenerateStats stats;
 };
 
@@ -167,23 +173,37 @@ class Generator {
   virtual bool supports_images() const { return false; }
   // Drafts a speculative round verifies at most (0 without speculation); GET /metrics reports it.
   virtual int spec_draft_window() const { return 0; }
-  // Bounded 2nd short slot (0 = disabled). When > 0, the scheduler may call short_begin / short_step /
-  // short_cancel from inside on_prefill_yield (between chunks of a long prefill) or between main requests.
-  virtual int short_slot_ctx() const { return 0; }
   virtual int read_yield_chunk() const { return 512; }
   virtual int read_yield_share() const { return 25; }
-  virtual void short_begin(std::span<const int32_t>, int, const Sampling&, std::span<const int32_t>) {
-    throw std::logic_error("short slot not supported");
+  // ---- batched decode (riders, see RuntimeOptions::batch_slots), driven by the scheduler on the worker thread.
+  // rider_slots(): how many requests can ride besides the main one (0 = off); rider_ctx(): the longest prompt plus
+  // answer a rider holds. rider_begin claims a free slot for a request (false: its memory does not fit now; retry
+  // later); rider_prefill runs one prefill chunk of at most max_chunk tokens (the first token comes with the last
+  // one); rider_round decodes one token for every decoding rider together (false: none) when no main request
+  // decodes (during its decode they ride along in its rounds); rider_take returns what a rider decoded since the
+  // last take and whether it is done; rider_cancel frees the slot.
+  virtual int rider_slots() const { return 0; }
+  virtual int rider_ctx() const { return 0; }
+  virtual bool rider_begin(int, std::span<const int32_t>, int, const Sampling&, std::span<const int32_t>) {
+    throw std::logic_error("batched decode not supported");
   }
-  virtual ShortStepResult short_step(int) { throw std::logic_error("short slot not supported"); }
-  virtual void short_cancel() noexcept {}
+  virtual bool rider_prefilling(int) const { return false; }
+  virtual ShortStepResult rider_prefill(int, int) { throw std::logic_error("batched decode not supported"); }
+  virtual bool rider_round() { return false; }
+  virtual ShortStepResult rider_take(int) { throw std::logic_error("batched decode not supported"); }
+  virtual void rider_cancel(int) noexcept {}
+  // Called on the worker thread before every speculative round of the main request (rider admission and output).
+  std::function<void()> on_decode_round;
+  // Background work while nothing is queued or running (worker thread); true: call again (more to do).
+  virtual bool idle_work() { return false; }
   // Progress hooks for GET /metrics, optional for generators: on_prefill_start(reused, prompt) once per request
   // when the reused prefix is known; on_prefill_chunk(tokens) as each prefill chunk finishes on the GPU (it runs
   // in a CUDA host callback, so it must not call CUDA).
   std::function<void(int, int)> on_prefill_start;
   std::function<void(int)> on_prefill_chunk;
   // Cooperative prefill yielding + mid-prefill cancellation hooks (set by Scheduler on the worker thread).
-  std::function<bool()> should_yield_prefill;
+  // should_yield_prefill(remaining): serve riders between prefill chunks (remaining = prompt tokens still to prefill)
+  std::function<bool(int)> should_yield_prefill;
   std::function<void(double)> on_prefill_yield;
   std::function<bool()> is_prefill_cancelled;
 };

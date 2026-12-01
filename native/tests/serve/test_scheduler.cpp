@@ -125,7 +125,6 @@ class YieldingGenerator final : public ingine::model::Generator {
 
   std::string model_id() const override { return "yielding"; }
   int max_model_len() const override { return 1 << 20; }
-  int short_slot_ctx() const override { return short_ctx_; }
   int read_yield_chunk() const override { return yield_chunk_; }
   int read_yield_share() const override { return 50; }
   bool supports_images() const override { return true; }
@@ -150,14 +149,14 @@ class YieldingGenerator final : public ingine::model::Generator {
         main_prefilled_at_abort.store(s, std::memory_order_release);
         return st;
       }
-      const bool yielding = should_yield_prefill && should_yield_prefill();
+      const bool yielding = should_yield_prefill && should_yield_prefill(1 << 20);
       const int T = std::min(yielding ? yield_chunk_ : full_chunk_, n - s);
       if (yielding) observed_yield_chunk.store(T, std::memory_order_release);
       std::this_thread::sleep_for(std::chrono::milliseconds(12));
       s += T;
       main_prefilled.store(s, std::memory_order_release);
       if (on_prefill_chunk) on_prefill_chunk(T);
-      if (s < n && should_yield_prefill && should_yield_prefill() && on_prefill_yield) {
+      if (s < n && should_yield_prefill && should_yield_prefill(1 << 20) && on_prefill_yield) {
         on_prefill_yield(0.012);
       }
     }
@@ -170,28 +169,45 @@ class YieldingGenerator final : public ingine::model::Generator {
     return st;
   }
 
-  void short_begin(std::span<const int32_t> prompt, int max_new_tokens, const Sampling&,
+  // one rider slot; prompts of up to short_ctx tokens are eligible (the scheduler keeps 1024 rows for the answer)
+  int rider_slots() const override { return 1; }
+  int rider_ctx() const override { return short_ctx_ + 1024; }
+
+  bool rider_begin(int, std::span<const int32_t> prompt, int max_new_tokens, const Sampling&,
                    std::span<const int32_t>) override {
     short_tag_ = prompt.empty() ? 0 : prompt[0];
     short_prompt_len_ = int(prompt.size());
     short_budget_ = max_new_tokens;
     short_emitted_ = 0;
     short_active_ = true;
+    prefilling_ = true;
+    finished_ = false;
+    pending_.clear();
     short_begins.fetch_add(1, std::memory_order_relaxed);
+    return true;
   }
 
-  ingine::model::ShortStepResult short_step(int) override {
-    ingine::model::ShortStepResult r;
-    if (!short_active_) {
-      r.done = true;
-      return r;
-    }
+  bool rider_prefilling(int) const override { return short_active_ && prefilling_; }
+
+  ingine::model::ShortStepResult rider_prefill(int id, int) override {
+    prefilling_ = false;
+    emit();
+    return rider_take(id);
+  }
+
+  bool rider_round() override {
+    if (!short_active_ || prefilling_ || finished_) return false;
     std::this_thread::sleep_for(std::chrono::milliseconds(3));
-    const int32_t tok = short_tag_ * 100 + short_emitted_;
-    r.tokens.push_back(tok);
-    ++short_emitted_;
-    if (short_emitted_ >= short_budget_) {
-      r.done = true;
+    emit();
+    return true;
+  }
+
+  ingine::model::ShortStepResult rider_take(int) override {
+    ingine::model::ShortStepResult r;
+    r.tokens = std::move(pending_);
+    pending_.clear();
+    r.done = finished_ || !short_active_;
+    if (r.done) {
       r.stats.prompt_tokens = short_prompt_len_;
       r.stats.generated_tokens = short_emitted_;
       short_active_ = false;
@@ -199,11 +215,12 @@ class YieldingGenerator final : public ingine::model::Generator {
     return r;
   }
 
-  void short_cancel() noexcept override {
+  void rider_cancel(int) noexcept override {
     if (short_active_) short_cancels.fetch_add(1, std::memory_order_relaxed);
     short_active_ = false;
     short_tag_ = -1;
     short_emitted_ = 0;
+    pending_.clear();
   }
 
   std::atomic<int> main_prefilled{0};
@@ -217,7 +234,12 @@ class YieldingGenerator final : public ingine::model::Generator {
  private:
   int short_ctx_, yield_chunk_, full_chunk_;
   int short_tag_ = -1, short_prompt_len_ = 0, short_budget_ = 0, short_emitted_ = 0;
-  bool short_active_ = false;
+  bool short_active_ = false, prefilling_ = false, finished_ = false;
+  std::vector<int32_t> pending_;
+  void emit() {
+    pending_.push_back(short_tag_ * 100 + short_emitted_);
+    if (++short_emitted_ >= short_budget_) finished_ = true;
+  }
 };
 
 void test_chunked_prefill_yield_interleaving() {
@@ -225,7 +247,8 @@ void test_chunked_prefill_yield_interleaving() {
   Scheduler s(gen, {}, 4);
   std::vector<int32_t> long_prompt(1536, 7);
   auto long_job = std::make_shared<Job>(long_prompt, 3, Sampling{});
-  auto short_job = std::make_shared<Job>(std::vector<int32_t>{4, 4, 4}, 3, Sampling{});
+  // long enough that the rider needs several yields (each yield runs rider rounds within its time share)
+  auto short_job = std::make_shared<Job>(std::vector<int32_t>{4, 4, 4}, 8, Sampling{});
   CHECK(s.submit(long_job));
   while (gen.main_prefilled.load(std::memory_order_acquire) == 0)
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -233,7 +256,7 @@ void test_chunked_prefill_yield_interleaving() {
   const auto short_toks = drain(*short_job);
   const bool long_still_prefilling_when_short_done = !gen.main_prefill_done.load(std::memory_order_acquire);
   CHECK(long_still_prefilling_when_short_done);  // short request completed BEFORE long prefill finished!
-  CHECK((short_toks == std::vector<int32_t>{400, 401, 402}));
+  CHECK((short_toks == std::vector<int32_t>{400, 401, 402, 403, 404, 405, 406, 407}));
   CHECK(gen.observed_yield_chunk.load(std::memory_order_acquire) == 128);
   const auto long_toks = drain(*long_job);
   CHECK((long_toks == std::vector<int32_t>{7000, 7001, 7002}));

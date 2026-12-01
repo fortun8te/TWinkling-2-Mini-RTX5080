@@ -169,13 +169,15 @@ T rd(std::ifstream& i) {
 
 // Teacher-forced decode of `ids` from an empty state: calls row(p, logits) for every position p < n - 1 whose
 // logits (device fp32 [V]) predict ids[p + 1]; rows come in groups of up to 8 (`rows` = group size).
+int g_max_width = 8;  // --width: the widest call of a teacher-forced decode (8, 4 or 2)
+
 template <class F>
 void forced(Runtime& rt, const std::vector<std::int32_t>& ids, F&& group) {
   reset_state(rt.state(), rt.stream());
   const int n = int(ids.size());
   int p = 0;
   while (p < n - 1) {
-    int m = 8;
+    int m = g_max_width;
     while (m > 1 && p + m > n - 1) m /= 2;
     if (!rt.has_width(m)) m = 1;
     rt.set_inputs(std::span<const std::int32_t>(ids.data() + p, std::size_t(m)), p);
@@ -183,6 +185,32 @@ void forced(Runtime& rt, const std::vector<std::int32_t>& ids, F&& group) {
     group(p, m, logits);
     p += m;
   }
+}
+
+// The same teacher-forced decode as a batched-decode rider (Runtime::run_rider_step): one row per call, the
+// sequence in rider slot 0; with riders > 1 the same tokens also run in slots 1.. (so the call has that many rows
+// and takes the tensor-core GEMV path), and slot 0's logits are reported.
+template <class F>
+void forced_rider(Runtime& rt, int riders, const std::vector<std::int32_t>& ids, F&& group) {
+  const int n = int(ids.size());
+  for (int r = 0; r < riders; ++r) slot_map(rt.rider_state(r), n + 8, rt.stream());
+  std::vector<std::int32_t> toks(static_cast<std::size_t>(riders));
+  std::vector<int> poss(static_cast<std::size_t>(riders));
+  for (int p = 0; p < n - 1; ++p) {
+    std::fill(toks.begin(), toks.end(), ids[std::size_t(p)]);
+    std::fill(poss.begin(), poss.end(), p);
+    rt.set_rider_inputs(riders, toks.data(), poss.data());
+    rt.run_rider_step(riders);
+    group(p, 1, rt.rider_logits());
+  }
+  CUDA_CHECK(cudaStreamSynchronize(rt.stream()));
+  for (int r = 0; r < riders; ++r) slot_unmap(rt.rider_state(r));
+}
+
+template <class F>
+void forced_any(Runtime& rt, int riders, const std::vector<std::int32_t>& ids, F&& group) {
+  if (riders > 0) forced_rider(rt, riders, ids, group);
+  else forced(rt, ids, group);
 }
 
 double percentile(std::vector<float> v, double q) {
@@ -208,7 +236,7 @@ int main(int argc, char** argv) {
   opt.max_ctx = 0;
   opt.prefill_chunk = 2048;
   fs::path data, dump, ref, calib, json_out;
-  int max_tokens = 4096, items_max = 0;
+  int max_tokens = 4096, items_max = 0, rider = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string k = argv[i];
     auto val = [&]() -> std::string {
@@ -223,6 +251,9 @@ int main(int argc, char** argv) {
     else if (k == "--expert-plan") opt.expert_plan = val();
     else if (k == "--embed-host") opt.embed_host = true;
     else if (k == "--kv-fp8") opt.kv_fp8 = true;
+    else if (k == "--kv-k4") opt.kv_fp8 = opt.kv_v4 = opt.kv_k4 = true;
+    else if (k == "--rider") rider = std::stoi(val());
+    else if (k == "--width") g_max_width = std::stoi(val());
     else if (k == "--bf16-dense") opt.dense_fp8 = false;
     else if (k == "--max-ctx") opt.max_ctx = std::stoi(val());
     else if (k == "--prefill-chunk") opt.prefill_chunk = std::stoi(val());
@@ -268,6 +299,7 @@ int main(int argc, char** argv) {
     cudaMemGetInfo(&free0, &total0);
     const auto t0 = Clock::now();
     Runtime rt(opt);
+    if (rider > 0) rt.enable_riders(rider, opt.max_ctx);
     std::size_t free1 = 0;
     cudaMemGetInfo(&free1, &total0);
     std::printf("loaded in %.1f s: %.0f MiB of VRAM used, %.0f MiB free\n",
@@ -325,7 +357,7 @@ int main(int argc, char** argv) {
       for (const Item& it : items) {
         const int n = int(it.ids.size());
         rows.assign(std::size_t(n - 1) * V, __half());
-        forced(rt, it.ids, [&](int p, int m, const float* logits) {
+        forced_any(rt, rider, it.ids, [&](int p, int m, const float* logits) {
           logsoftmax_kernel<<<m, kThreads, 0, s>>>(logits, static_cast<__half*>(half_rows.p));
           CUDA_CHECK(cudaMemcpyAsync(rows.data() + std::size_t(p) * V, half_rows.p, std::size_t(m) * V * 2,
                                      cudaMemcpyDeviceToHost, s));
@@ -369,7 +401,7 @@ int main(int argc, char** argv) {
       rin.read(reinterpret_cast<char*>(rows.data()), std::streamsize(rows.size() * 2));
       if (!rin) throw std::runtime_error("reference file truncated");
       std::vector<float> host(std::size_t(n) * 4);
-      forced(rt, it.ids, [&](int p, int m, const float* logits) {
+      forced_any(rt, rider, it.ids, [&](int p, int m, const float* logits) {
         CUDA_CHECK(cudaMemcpyAsync(half_rows.p, rows.data() + std::size_t(p) * V, std::size_t(m) * V * 2,
                                    cudaMemcpyHostToDevice, s));
         CUDA_CHECK(cudaMemcpyAsync(targets.p, it.ids.data() + p + 1, std::size_t(m) * 4, cudaMemcpyHostToDevice, s));

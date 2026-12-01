@@ -247,6 +247,11 @@ struct State {
   std::vector<DeviceBuffer> storage;
 
   std::array<GrowableBuffer, NUM_FULL_VISITS> elastic_k, elastic_v;
+  // Request slots (make_slot_state): rings and conv states over VMM ranges with stable addresses, mapped only while
+  // a request holds the slot (slot_map / slot_unmap); the full caches are elastic.
+  std::vector<GrowableBuffer> slot_buffers;
+  bool slot() const noexcept { return !slot_buffers.empty(); }
+  bool slot_mapped() const noexcept { return slot() && slot_buffers.front().mapped_bytes() > 0; }
 
   // per-visit views
   Tensor k_ring_at(int ring) const;
@@ -256,6 +261,10 @@ struct State {
   Tensor k_full_at(int full) const;
   Tensor v_full_at(int full) const;
   void ensure_full_rows(int rows);
+  // Elastic caches: unmap rows beyond `rows` (whole growth steps; no kernel may still read them). Returns bytes freed.
+  std::size_t shrink_full_rows(int rows);
+  // Elastic caches: rows currently mapped (max_ctx otherwise).
+  int mapped_full_rows() const;
   float* conv_k_at(int v) const { return ptr<float>(conv_k) + std::size_t(v) * 3 * KV_DIM; }
   float* conv_v_at(int v) const { return ptr<float>(conv_v) + std::size_t(v) * 3 * KV_DIM; }
   float* conv_attn_at(int v) const { return ptr<float>(conv_attn) + std::size_t(v) * 3 * HIDDEN; }

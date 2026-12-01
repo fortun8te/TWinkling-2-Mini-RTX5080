@@ -4,6 +4,7 @@
 #include "core/device.h"
 #include "kernels/common/value4.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -85,6 +86,122 @@ void State::ensure_full_rows(int rows) {
     }
     throw;
   }
+}
+
+namespace {
+constexpr std::size_t kSlotPage = std::size_t(2) << 20;
+std::size_t page_up(std::size_t b) { return (b + kSlotPage - 1) / kSlotPage * kSlotPage; }
+// the fixed-size tensors of a slot: k_ring, v_ring, ring_pos, conv_k, conv_v, conv_attn, conv_mlp
+std::array<std::size_t, 7> slot_fixed_bytes(bool ring_fp8) {
+  const std::size_t ring = std::size_t(NUM_SLIDING_VISITS) * WINDOW * KV_DIM * (ring_fp8 ? 1 : 2);
+  const std::size_t kv_conv = std::size_t(NUM_VISITS) * (CONV_K - 1) * KV_DIM * 4;
+  const std::size_t h_conv = std::size_t(NUM_VISITS) * (CONV_K - 1) * HIDDEN * 4;
+  return {ring, ring, std::size_t(NUM_SLIDING_VISITS) * WINDOW * 8, kv_conv, kv_conv, h_conv, h_conv};
+}
+std::size_t full_row_bytes(const State& st, bool value) {
+  const bool four = value ? st.kv_v4 : st.kv_k4;
+  return four ? std::size_t(KV_HEADS) * kernels::value4::kHeadBytes : std::size_t(KV_DIM) * (st.kv_fp8 ? 1 : 2);
+}
+}  // namespace
+
+std::size_t State::shrink_full_rows(int rows) {
+  if (!elastic()) return 0;
+  rows = std::max(rows, 0);
+  std::size_t freed = 0;
+  for (int i = 0; i < NUM_FULL_VISITS; ++i) {
+    for (GrowableBuffer* b : {&elastic_k[i], &elastic_v[i]}) {
+      const std::size_t before = b->mapped_bytes();
+      const bool value = b == &elastic_v[i];
+      b->rollback(std::size_t(rows) * full_row_bytes(*this, value));
+      freed += before - b->mapped_bytes();
+    }
+  }
+  return freed;
+}
+
+int State::mapped_full_rows() const {
+  if (!elastic()) return max_ctx;
+  std::size_t rows = std::size_t(max_ctx);
+  for (int i = 0; i < NUM_FULL_VISITS; ++i) {
+    rows = std::min(rows, elastic_k[i].mapped_bytes() / full_row_bytes(*this, false));
+    rows = std::min(rows, elastic_v[i].mapped_bytes() / full_row_bytes(*this, true));
+  }
+  return int(rows);
+}
+
+State make_slot_state(int max_ctx, bool kv_fp8, bool kv_v4, bool kv_k4) {
+  if (kv_v4 && !kv_fp8) throw std::invalid_argument("INT4 global values require FP8 global keys");
+  if (kv_k4 && !kv_v4) throw std::invalid_argument("INT4 global keys require INT4 global values");
+  if (max_ctx < 64 || max_ctx > (1 << 30)) throw std::invalid_argument("slot max_ctx must be in 64..2^30");
+  State st;
+  st.max_ctx = max_ctx;
+  st.kv_fp8 = kv_fp8;
+  st.ring_fp8 = kv_fp8 && ring_fp8_enabled();
+  st.kv_v4 = kv_v4;
+  st.kv_k4 = kv_k4;
+  for (std::size_t b : slot_fixed_bytes(st.ring_fp8)) st.slot_buffers.emplace_back(b);
+  const DType ring_dt = st.ring_fp8 ? DType::FP8_E4M3FN : DType::BF16;
+  auto& sb = st.slot_buffers;
+  st.k_ring = rm(sb[0].data(), ring_dt, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
+  st.v_ring = rm(sb[1].data(), ring_dt, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
+  st.ring_pos = rm(sb[2].data(), DType::I64, {NUM_SLIDING_VISITS, WINDOW});
+  st.conv_k = rm(sb[3].data(), DType::FP32, {NUM_VISITS, CONV_K - 1, KV_DIM});
+  st.conv_v = rm(sb[4].data(), DType::FP32, {NUM_VISITS, CONV_K - 1, KV_DIM});
+  st.conv_attn = rm(sb[5].data(), DType::FP32, {NUM_VISITS, CONV_K - 1, HIDDEN});
+  st.conv_mlp = rm(sb[6].data(), DType::FP32, {NUM_VISITS, CONV_K - 1, HIDDEN});
+  const std::size_t k_bytes = std::size_t(max_ctx) * full_row_bytes(st, false);
+  const std::size_t v_bytes = std::size_t(max_ctx) * full_row_bytes(st, true);
+  for (int i = 0; i < NUM_FULL_VISITS; ++i) {
+    st.elastic_k[i] = GrowableBuffer(k_bytes);
+    st.elastic_v[i] = GrowableBuffer(v_bytes);
+  }
+  return st;
+}
+
+std::size_t slot_bytes(const State& st, int rows) {
+  std::size_t n = 0;
+  for (std::size_t b : slot_fixed_bytes(st.ring_fp8)) n += page_up(b);
+  n += NUM_FULL_VISITS * (page_up(std::size_t(rows) * full_row_bytes(st, false)) +
+                          page_up(std::size_t(rows) * full_row_bytes(st, true)));
+  return n;
+}
+
+void slot_map(State& st, int rows, cudaStream_t stream) {
+  if (!st.slot()) throw std::logic_error("slot_map: not a slot state");
+  const std::array<std::size_t, 7> fixed = slot_fixed_bytes(st.ring_fp8);
+  try {
+    for (std::size_t i = 0; i < fixed.size(); ++i) st.slot_buffers[i].grow(fixed[i]);
+    st.ensure_full_rows(std::max(rows, 8));
+  } catch (...) {
+    slot_unmap(st);
+    throw;
+  }
+  reset_state(st, stream);
+  st.length = 0;
+}
+
+void slot_unmap(State& st) {
+  for (auto& b : st.slot_buffers) b.rollback(0);
+  for (int i = 0; i < NUM_FULL_VISITS; ++i) {
+    st.elastic_k[i].rollback(0);
+    st.elastic_v[i].rollback(0);
+  }
+  st.length = 0;
+}
+
+void slot_copy(State& dst, const State& src, int rows, cudaStream_t stream) {
+  if (!dst.slot() || !src.slot() || dst.ring_fp8 != src.ring_fp8 || dst.kv_k4 != src.kv_k4 || dst.kv_v4 != src.kv_v4)
+    throw std::invalid_argument("slot_copy: incompatible slots");
+  for (auto t : {&State::k_ring, &State::v_ring, &State::ring_pos, &State::conv_k, &State::conv_v, &State::conv_attn,
+                 &State::conv_mlp})
+    CUDA_CHECK(cudaMemcpyAsync((dst.*t).data, (src.*t).data, (src.*t).bytes(), cudaMemcpyDeviceToDevice, stream));
+  for (int i = 0; i < NUM_FULL_VISITS; ++i) {
+    CUDA_CHECK(cudaMemcpyAsync(dst.k_full_at(i).data, src.k_full_at(i).data, std::size_t(rows) * full_row_bytes(src, false),
+                               cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(dst.v_full_at(i).data, src.v_full_at(i).data, std::size_t(rows) * full_row_bytes(src, true),
+                               cudaMemcpyDeviceToDevice, stream));
+  }
+  dst.length = src.length;
 }
 
 State make_state(int max_ctx, bool kv_fp8, bool kv_v4, bool elastic_kv, bool kv_k4) {

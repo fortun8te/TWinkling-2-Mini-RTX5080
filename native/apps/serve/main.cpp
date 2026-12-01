@@ -69,6 +69,7 @@ int main(int argc, char** argv) {
   std::string model_dir, host = "127.0.0.1", ablation, backend = "fast", model_id, log_level = "INFO";
   int port = 8003, max_ctx = 65536, max_queue = 4, max_model_len = 0, park_mb = -1, prefill_chunk = 3072;
   int short_slot_ctx = -1, read_yield_chunk = -1, read_yield_share = -1;
+  int batch_slots = -1, slot_ctx = -1, vram_floor_mib = -1;
   int park_host_mb = 0;
   bool embed_host = false;
   int prefill_stage_mib = 0;
@@ -116,12 +117,20 @@ int main(int argc, char** argv) {
             &park_host_mb);
   ap.option("--prefill-chunk", "", "tokens per prefill chunk (1..4096; larger chunks use more scratch)",
             &prefill_chunk);
+  ap.option("--batch-slots", "",
+            "requests decoded at once (1 = one at a time; env INGINE_BATCH_SLOTS): the others ride along in the main "
+            "request's verify calls with their own caches, mapped from free VRAM while they run",
+            &batch_slots);
+  ap.option("--slot-ctx", "", "longest prompt plus answer of a rider request (default 32768; env INGINE_SLOT_CTX)",
+            &slot_ctx);
+  ap.option("--vram-floor-mib", "", "free VRAM (NVML view) that rider admission keeps (default 450; env "
+            "INGINE_VRAM_FLOOR_MIB)", &vram_floor_mib);
   ap.option("--short-slot-ctx", "",
-            "opt-in context limit (tokens) for a memory-bounded 2nd short slot serviced between long prefill "
-            "chunks (0 = off; env INGINE_SHORT_SLOT_CTX; auto-disabled if VRAM reserve is tight)",
+            "older form of --batch-slots 2 --slot-ctx N (0 = off; env INGINE_SHORT_SLOT_CTX)",
             &short_slot_ctx);
   ap.option("--read-yield-chunk", "",
-            "prefill chunk rows when another short request is active or waiting (default 512; env INGINE_READ_YIELD_CHUNK)",
+            "prefill chunk rows while riders are served between the chunks of a long prefill (default 2048; env "
+            "INGINE_READ_YIELD_CHUNK)",
             &read_yield_chunk);
   ap.option("--read-yield-share", "",
             "percentage of previous long-prefill chunk wall time budgeted to the short slot (1..90, default 25; "
@@ -177,9 +186,20 @@ int main(int argc, char** argv) {
     const char* e = std::getenv("INGINE_SHORT_SLOT_CTX");
     short_slot_ctx = e ? std::atoi(e) : 0;
   }
+  auto env_int = [](const char* name, int fallback) {
+    const char* e = std::getenv(name);
+    return e ? std::atoi(e) : fallback;
+  };
+  if (batch_slots < 0) batch_slots = env_int("INGINE_BATCH_SLOTS", short_slot_ctx > 0 ? 2 : 1);
+  if (slot_ctx < 0) slot_ctx = env_int("INGINE_SLOT_CTX", short_slot_ctx > 0 ? short_slot_ctx : 32768);
+  if (vram_floor_mib < 0) vram_floor_mib = env_int("INGINE_VRAM_FLOOR_MIB", 450);
+  if (batch_slots < 1 || batch_slots > 7 || slot_ctx < 2048 || vram_floor_mib < 0) {
+    std::cerr << "ingine-serve: error: --batch-slots must be in 1..7, --slot-ctx >= 2048, --vram-floor-mib >= 0\n";
+    return 2;
+  }
   if (read_yield_chunk < 0) {
     const char* e = std::getenv("INGINE_READ_YIELD_CHUNK");
-    read_yield_chunk = e ? std::atoi(e) : 512;
+    read_yield_chunk = e ? std::atoi(e) : 2048;
   }
   if (read_yield_share < 0) {
     const char* e = std::getenv("INGINE_READ_YIELD_SHARE");
@@ -232,7 +252,9 @@ int main(int argc, char** argv) {
       options.expert_plan = expert_plan;
       options.prefill_stage_mib = prefill_stage_mib;
       options.prefill_overlap = prefill_overlap;
-      options.short_slot_ctx = short_slot_ctx;
+      options.batch_slots = batch_slots;
+      options.slot_ctx = slot_ctx;
+      options.vram_floor_mib = vram_floor_mib;
       options.read_yield_chunk = read_yield_chunk;
       options.read_yield_share = read_yield_share;
       generator = ingine::model::make_generator(options);

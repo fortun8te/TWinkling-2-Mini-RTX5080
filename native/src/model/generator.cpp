@@ -8,6 +8,7 @@
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/vram.h"
 #include "kernels/head/head.h"
 #include "model/drafter.h"
 #include "model/dflash2.h"
@@ -157,7 +158,8 @@ class EngineGenerator final : public Generator {
     const auto widths = rt_.verify_widths();
     return drafter_ && !widths.empty() ? *std::max_element(widths.begin(), widths.end()) - 1 : 0;
   }
-  int short_slot_ctx() const override { return rt_.short_slot_ctx(); }
+  int rider_slots() const override { return int(riders_.size()); }
+  int rider_ctx() const override { return riders_.empty() ? 0 : rt_.slot_ctx(); }
   int read_yield_chunk() const override {
     return std::clamp(options_.read_yield_chunk, std::min(16, options_.prefill_chunk), options_.prefill_chunk);
   }
@@ -190,6 +192,7 @@ class EngineGenerator final : public Generator {
       }
       spec_ = std::make_unique<SpecLoop>(rt_, *drafter_, flash_.get());
     }
+    if (options.batch_slots > 1) enable_riders();
     // checkpoint layout: target state | drafter context | last prompt logits (in pinned host RAM to free ~300 MiB VRAM)
     checkpoint_drafter_ = carved(rt_.checkpoint_bytes());
     checkpoint_logits_ = checkpoint_drafter_ + (drafter_ ? carved(drafter_->checkpoint_bytes()) : 0);
@@ -223,34 +226,6 @@ class EngineGenerator final : public Generator {
     }();
     const std::size_t wsl_wddm_slack = is_wsl ? (std::size_t{640} << 20) : std::size_t{0};
     std::size_t reclaimed_left = prefiller_.reclaimed_bytes();
-    if (options.short_slot_ctx > 0) {
-      const int req_ctx = std::min(options.short_slot_ctx, options.max_ctx);
-      std::size_t free = 0, total = 0;
-      CUDA_CHECK(cudaMemGetInfo(&free, &total));
-      const std::size_t need = rt_.short_slot_estimate_bytes(req_ctx);
-      const std::size_t effective_free = free + wsl_wddm_slack;
-      const std::size_t short_reserve =
-          is_wsl && !std::getenv("INGINE_LEND_RESERVE_MIB")
-              ? (std::size_t(vision_ ? 448 : 128) << 20) + unmapped_elastic_kv
-              : safety_reserve;
-      if (req_ctx >= 64 && effective_free >= need + short_reserve) {
-        try {
-          rt_.enable_short_slot(req_ctx);
-          short_logits_ = DeviceBuffer(std::size_t(UNPADDED_VOCAB) * sizeof(float));
-          reclaimed_left = reclaimed_left > need ? reclaimed_left - need : 0;
-          CUDA_CHECK(cudaMemGetInfo(&free, &total));
-          spdlog::info("short slot enabled: ctx={} (est {:.1f} MiB, cudaMemGetInfo {:.1f} MiB free, yield_chunk={}, share={}%)",
-                       req_ctx, double(need) / (1024.0 * 1024.0), double(free) / (1024.0 * 1024.0),
-                       read_yield_chunk(), read_yield_share());
-        } catch (const std::exception& e) {
-          spdlog::warn("short slot disabled on allocation failure: {}", e.what());
-        }
-      } else {
-        spdlog::warn("short slot disabled: requested ctx={} needs {:.1f} MiB + {:.1f} MiB reserve, only {:.1f} MiB effective free (cuda {:.1f} MiB)",
-                     req_ctx, double(need) / (1024.0 * 1024.0), double(short_reserve) / (1024.0 * 1024.0),
-                     double(effective_free) / (1024.0 * 1024.0), double(free) / (1024.0 * 1024.0));
-      }
-    }
     {
       const std::size_t cold = rt_.cold_expert_bytes();
       const std::size_t arena_b = prefiller_.lend_arena_bytes();
@@ -285,6 +260,18 @@ class EngineGenerator final : public Generator {
       }
       rt_.setup_prefill_lend(prefiller_.lend_arena(), prefiller_.lend_arena_bytes(), extra_lend_.p, extra_lend_.bytes);
       CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+    }
+    tier_enabled_ = [] {
+      const char* e = std::getenv("INGINE_EXPERT_TIER");
+      return !e || std::atoi(e) != 0;
+    }();
+    if (tier_enabled_) {
+      rt_.setup_tier();
+      const auto t0 = std::chrono::steady_clock::now();
+      const int steps = rt_.tier_fill(tier_keep_free(), 1 << 20);
+      spdlog::info("expert tier: {} more experts in VRAM ({:.0f} MiB, {:.2f} s), {:.0f} MiB free (keeps {:.0f})", steps,
+                   double(rt_.tier_bytes()) / 1048576.0, seconds_since(t0), double(vram_free_bytes()) / 1048576.0,
+                   double(tier_keep_free()) / 1048576.0);
     }
     if (options.park_host_mb > 0) {
       park_budget_ = std::size_t(options.park_host_mb) << 20;
@@ -330,7 +317,8 @@ class EngineGenerator final : public Generator {
     auto t = std::chrono::steady_clock::now();
     // Map the admitted request (including speculative padding) before mutating the live
     // conversation. A mapping failure leaves its prefix and parked checkpoints intact.
-    rt_.state().ensure_full_rows(n + std::max(0, max_new_tokens) + reserve);
+    // (elastic caches: the prompt and a growth step now, more as the answer grows; riders give way if memory is short)
+    ensure_main_rows(n + reserve + 1);
     try {
       const bool use_flash = flash_ && (sampling.temperature <= 0.f || !sampling.forced.empty());
       if (!prefill(prompt, full_prompt.images, use_flash, stats)) {
@@ -349,13 +337,18 @@ class EngineGenerator final : public Generator {
         if (max_new_tokens > 0) {
           rt_.populate_prefill_lend();
           drafter_->set_seed(rng.seed);
-          spec_->generate(token, max_new_tokens, sampling, rng, stop_ids, on_tokens, stats, tokens_in_state_);
+          spec_->on_rows = [this](int rows) { ensure_main_rows(rows); };
+          spec_->generate(token, max_new_tokens, sampling, rng, stop_ids, on_tokens, stats, tokens_in_state_,
+                          riders_.empty() ? nullptr : &batch_hooks_);
         }
       } else {
         if (max_new_tokens > 1) rt_.populate_prefill_lend();
         decode(n, max_new_tokens, sampling, rng, stop_ids, on_tokens, stats, t);
       }
       CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+      // give back cache rows the answer did not use (the conversation stays for the next turn)
+      if (rt_.state().elastic()) rt_.state().shrink_full_rows(int(tokens_in_state_.size()) + reserve + kMainStep);
+      if (tier_enabled_ && riders_active() == 0) rt_.tier_fill(tier_keep_free(), 64);
     } catch (...) {
       forget_state();
       throw;
@@ -364,135 +357,154 @@ class EngineGenerator final : public Generator {
     return stats;
   }
 
-  void short_begin(std::span<const std::int32_t> prompt, int max_new_tokens, const Sampling& sampling,
+  // ---- batched decode: riders (RuntimeOptions::batch_slots). Rider ids are the scheduler's; physical slots are
+  // Runtime::rider_state(i). Decoding riders always hold slots [0, d) (the batch graphs name slots 0..n-1); at most
+  // one rider prefills at a time, in slot d. A rider that ends gives its slot back at once and the others move
+  // down (state copy), so the order holds; its last tokens wait in its session until rider_take.
+  bool rider_begin(int id, std::span<const std::int32_t> prompt, int max_new_tokens, const Sampling& sampling,
                    std::span<const std::int32_t> stop_ids) override {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (rt_.short_slot_ctx() <= 0) throw std::logic_error("short slot is not enabled");
-    if (prompt.empty()) throw std::invalid_argument("short prompt is empty");
+    RiderSession& r = riders_.at(std::size_t(id));
+    if (r.active) throw std::logic_error("rider_begin: rider slot in use");
+    if (prompt.empty()) throw std::invalid_argument("rider prompt is empty");
     const int n = int(prompt.size());
-    int budget = max_new_tokens;
-    if (!sampling.forced.empty()) budget = std::min(budget, int(sampling.forced.size()));
-    if (n + std::int64_t(budget) > rt_.short_slot_ctx()) {
-      budget = rt_.short_slot_ctx() - n;
-      if (budget <= 0)
-        throw std::invalid_argument("short prompt of " + std::to_string(n) + " tokens exceeds short_slot_ctx " +
-                                    std::to_string(rt_.short_slot_ctx()));
+    if (n + kRiderReserve > rt_.slot_ctx())
+      throw std::invalid_argument("rider prompt of " + std::to_string(n) + " tokens exceeds the slot context");
+    for (const RiderSession& o : riders_)
+      if (o.active && o.slot >= 0 && !o.prefill_done) return false;  // one prefill at a time
+    const int slot = slots_held();
+    if (slot >= int(riders_.size())) return false;
+    State& st = rt_.rider_state(slot);
+    const int rows = std::min(rt_.slot_ctx(), n + kRiderReserve);
+    if (tier_enabled_) rt_.tier_release(slot_bytes(st, rows), rider_keep_free());
+    if (!vram_fits(slot_bytes(st, rows))) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now - last_refusal_log_ > std::chrono::seconds(5)) {
+        last_refusal_log_ = now;
+        spdlog::info("rider waits for memory: slot needs {:.0f} MiB, {:.0f} MiB free, floor {} MiB",
+                     double(slot_bytes(st, rows)) / 1048576.0, double(vram_free_bytes()) / 1048576.0,
+                     options_.vram_floor_mib);
+      }
+      return false;
     }
-    ShortSession s;
+    try {
+      slot_map(st, rows, rt_.stream());
+    } catch (const std::exception& e) {
+      cudaGetLastError();
+      spdlog::warn("rider slot {} not mapped ({} rows): {}", slot, rows, e.what());
+      return false;
+    }
+    RiderSession s;
+    s.active = true;
+    s.slot = slot;
+    s.rows = rows;
     s.prompt.assign(prompt.begin(), prompt.end());
-    s.max_new_tokens = budget;
+    s.requested_tokens = sampling.forced.empty() ? max_new_tokens : std::min(max_new_tokens, int(sampling.forced.size()));
+    s.max_new_tokens = std::min(s.requested_tokens, rt_.slot_ctx() - n);
     s.sampling = sampling;
-    s.sampling.forced = {};  // copied into s.forced below so span stays valid
+    s.sampling.forced = {};
     s.forced.assign(sampling.forced.begin(), sampling.forced.end());
     s.stop_ids.assign(stop_ids.begin(), stop_ids.end());
     s.rng.seed = sampling.seed ? *sampling.seed : (std::uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
     s.stats.prompt_tokens = n;
+    s.stats.reuse = Reuse::None;
     s.t_prefill_start = std::chrono::steady_clock::now();
-
-    State& st = rt_.short_state();
-    const cudaStream_t stream = rt_.stream();
-    const bool extend = !short_tokens_in_state_.empty() && int(short_tokens_in_state_.size()) < n &&
-                        std::equal(short_tokens_in_state_.begin(), short_tokens_in_state_.end(), s.prompt.begin());
-    if (extend) {
-      s.prefill_pos = int(short_tokens_in_state_.size());
-      s.stats.reused_tokens = s.prefill_pos;
-      s.stats.reuse = Reuse::Extend;
-    } else {
-      reset_state(st, stream);
-      short_tokens_in_state_.clear();
-      s.prefill_pos = 0;
-      s.stats.reused_tokens = 0;
-      s.stats.reuse = Reuse::None;
-    }
-    st.length = s.prefill_pos;
-    s.active = true;
-    short_session_ = std::move(s);
+    r = std::move(s);
+    slot_owner_[std::size_t(slot)] = id;
+    return true;
   }
 
-  ShortStepResult short_step(int max_prefill_chunk) override {
+  bool rider_prefilling(int id) const override {
+    const RiderSession& r = riders_.at(std::size_t(id));
+    return r.active && r.slot >= 0 && !r.prefill_done;
+  }
+
+  ShortStepResult rider_prefill(int id, int max_chunk) override {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
+    RiderSession& s = riders_.at(std::size_t(id));
     ShortStepResult res;
-    if (!short_session_.active || short_session_.finished) {
-      res.done = true;
-      res.stats = short_session_.stats;
+    if (!rider_prefilling(id)) {
+      res.idle = true;
       return res;
     }
-    auto& s = short_session_;
     const cudaStream_t stream = rt_.stream();
     const int n = int(s.prompt.size());
-    auto is_stop = [&](std::int32_t tok) {
-      return std::find(s.stop_ids.begin(), s.stop_ids.end(), tok) != s.stop_ids.end();
-    };
     try {
-      if (!s.prefill_done) {
-        const int chunk =
-            std::clamp(max_prefill_chunk, std::min(16, options_.prefill_chunk), options_.prefill_chunk);
-        const int T = std::min(chunk, n - s.prefill_pos);
-        rt_.vacate_prefill_lend();
-        prefiller_.sync_transfer_after_stream(stream);
-        CUDA_CHECK(cudaMemcpyAsync(chunk_tokens_.p, s.prompt.data() + s.prefill_pos,
-                                   std::size_t(T) * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
-        const bool last_chunk = (s.prefill_pos + T == n);
-        float* out_logits = last_chunk ? static_cast<float*>(short_logits_.p) : nullptr;
-        prefiller_.run(rt_.short_state(), static_cast<const std::int32_t*>(chunk_tokens_.p), T, s.prefill_pos,
-                       out_logits, nullptr, {});
-        short_tokens_in_state_.insert(short_tokens_in_state_.end(), s.prompt.begin() + s.prefill_pos,
-                                      s.prompt.begin() + s.prefill_pos + T);
-        s.prefill_pos += T;
-        if (last_chunk) {
-          std::int32_t tok = sample(static_cast<const float*>(short_logits_.p), s.sampling, s.rng);
-          if (!s.forced.empty()) tok = s.forced[0];
-          s.stats.prefill_seconds = seconds_since(s.t_prefill_start);
-          s.t_decode_start = std::chrono::steady_clock::now();
-          s.prefill_done = true;
-          s.generated = 1;
-          s.stats.generated_tokens = 1;
-          s.pending_tok = tok;
-          s.next_pos = n;
-          res.tokens.push_back(tok);
-          if (s.generated >= s.max_new_tokens || is_stop(tok)) {
-            s.finished = true;
-            s.stats.decode_seconds = seconds_since(s.t_decode_start);
-            res.done = true;
-            res.stats = s.stats;
-          }
-        } else {
-          CUDA_CHECK(cudaStreamSynchronize(stream));
-        }
+      const int chunk = std::clamp(max_chunk, std::min(16, options_.prefill_chunk), options_.prefill_chunk);
+      const int T = std::min(chunk, n - s.prefill_pos);
+      rt_.vacate_prefill_lend();
+      prefiller_.sync_transfer_after_stream(stream);
+      CUDA_CHECK(cudaMemcpyAsync(chunk_tokens_.p, s.prompt.data() + s.prefill_pos, std::size_t(T) * sizeof(std::int32_t),
+                                 cudaMemcpyHostToDevice, stream));
+      const bool last = s.prefill_pos + T == n;
+      prefiller_.run(rt_.rider_state(s.slot), static_cast<const std::int32_t*>(chunk_tokens_.p), T, s.prefill_pos,
+                     last ? static_cast<float*>(rider_logits_.p) : nullptr, nullptr, {});
+      s.prefill_pos += T;
+      if (!last) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
         return res;
       }
-
-      // Decode one width-1 step on short_state_ using short_decoder_'s CUDA graph (permanent extra_lend_ only).
-      const std::int32_t in_tok[1] = {s.pending_tok};
-      rt_.set_inputs(in_tok, s.next_pos);
-      const float* logits = rt_.run_short_step();
-      short_tokens_in_state_.push_back(s.pending_tok);
-      std::int32_t tok = sample(logits, s.sampling, s.rng);
-      if (s.generated < int(s.forced.size())) tok = s.forced[std::size_t(s.generated)];
-      ++s.next_pos;
-      ++s.generated;
-      s.stats.generated_tokens = s.generated;
-      s.pending_tok = tok;
-      res.tokens.push_back(tok);
-      if (s.generated >= s.max_new_tokens || is_stop(tok)) {
-        s.finished = true;
-        s.stats.decode_seconds = seconds_since(s.t_decode_start);
-        res.done = true;
-        res.stats = s.stats;
-      }
-      return res;
+      std::int32_t tok = sample(static_cast<const float*>(rider_logits_.p), s.sampling, s.rng);
+      if (!s.forced.empty()) tok = s.forced[0];
+      s.stats.prefill_seconds = seconds_since(s.t_prefill_start);
+      s.t_decode_start = std::chrono::steady_clock::now();
+      s.prefill_done = true;
+      s.next_pos = n;
+      rider_emit(s, tok);
+      if (s.finished) release_rider(id);
+      return rider_take(id);
     } catch (...) {
-      short_cancel();
+      rider_cancel(id);
       throw;
     }
   }
 
-  void short_cancel() noexcept override {
+  bool rider_round() override {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
-    if (rt_.stream()) cudaStreamSynchronize(rt_.stream());
-    if (rt_.short_slot_ctx() > 0) reset_state(rt_.short_state(), rt_.stream());
-    short_tokens_in_state_.clear();
-    short_session_ = ShortSession{};
+    RiderInputs in;
+    const int n = rider_inputs(in, int(riders_.size()));
+    if (n == 0) return false;
+    const cudaStream_t stream = rt_.stream();
+    rt_.populate_prefill_lend();
+    std::array<std::int32_t, kernels::kMaxRiders> toks{};
+    std::array<int, kernels::kMaxRiders> poss{};
+    for (int i = 0; i < n; ++i) toks[i] = in[i].token, poss[i] = in[i].position;
+    rt_.set_rider_inputs(n, toks.data(), poss.data());
+    rt_.run_rider_step(n);
+    auto* sampled = static_cast<std::int32_t*>(rider_sampled_.p);
+    for (int i = 0; i < n; ++i)
+      head::sample(rt_.rider_logits() + std::size_t(i) * UNPADDED_VOCAB, 1, UNPADDED_VOCAB, UNPADDED_VOCAB, in[i].params,
+                   *in[i].rng, sampled + i, stream);
+    CUDA_CHECK(cudaMemcpyAsync(rider_host_.data(), sampled, std::size_t(n) * sizeof(std::int32_t),
+                               cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::array<std::int32_t, kernels::kMaxRiders> got{};
+    std::memcpy(got.data(), rider_host_.data(), std::size_t(n) * sizeof(std::int32_t));
+    batch_end(std::span<const std::int32_t>(got.data(), std::size_t(n)));
+    return true;
+  }
+
+  ShortStepResult rider_take(int id) override {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    RiderSession& s = riders_.at(std::size_t(id));
+    ShortStepResult res;
+    res.tokens = std::move(s.pending_out);
+    s.pending_out.clear();
+    res.done = s.finished || !s.active;
+    res.clipped = s.finished && s.clipped;
+    res.stats = s.stats;
+    if (res.done) s = RiderSession{};
+    return res;
+  }
+
+  void rider_cancel(int id) noexcept override {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (id < 0 || id >= int(riders_.size())) return;
+    try {
+      release_rider(id);
+    } catch (...) {
+    }
+    riders_[std::size_t(id)] = RiderSession{};
   }
 
   ~EngineGenerator() override {
@@ -502,6 +514,237 @@ class EngineGenerator final : public Generator {
   }
 
  private:
+  struct RiderSession {
+    bool active = false;  // claimed by rider_begin, until rider_take reports it done
+    int slot = -1;        // physical slot while it holds one
+    int rows = 0;         // cache rows mapped in its slot
+    std::vector<std::int32_t> prompt, forced, stop_ids;
+    int max_new_tokens = 0, requested_tokens = 0;
+    Sampling sampling;
+    head::SamplerRng rng;
+    GenerateStats stats;
+    std::chrono::steady_clock::time_point t_prefill_start, t_decode_start;
+    int prefill_pos = 0, generated = 0, next_pos = 0;
+    std::int32_t pending_tok = 0;
+    bool prefill_done = false, finished = false, clipped = false;
+    std::vector<std::int32_t> pending_out;  // emitted, not yet taken
+  };
+
+  static constexpr int kRiderReserve = 1024;  // rows a rider's prompt leaves for its answer (mapped as it decodes)
+  static constexpr int kMainStep = 4096;      // elastic main caches grow by this many rows
+
+  // Elastic main caches: map rows [0, rows) (plus a growth step) before a prefill or decode round needs them. Free
+  // VRAM must stay above the floor; riders give way first (each continues later as a main job, output unchanged).
+  void ensure_main_rows(int rows) {
+    State& st = rt_.state();
+    if (!st.elastic()) return;
+    rows = std::min(rows, st.max_ctx);
+    mapped_rows_ = st.mapped_full_rows();
+    if (rows <= mapped_rows_) return;
+    const int target = std::min(st.max_ctx, rows + kMainStep);
+    const std::size_t per_row = rt_.full_rows_bytes(1);
+    const std::size_t bytes = per_row * std::size_t(target - mapped_rows_);
+    const std::size_t floor = std::size_t(std::max(0, options_.vram_floor_mib)) << 20;
+    if (tier_enabled_) rt_.tier_release(bytes, floor + (std::size_t(32) << 20));
+    while (vram_free_bytes() < bytes + floor && preempt_rider()) {
+    }
+    st.ensure_full_rows(target);
+    mapped_rows_ = st.mapped_full_rows();
+  }
+
+  // Memory pressure: the most recently started rider stops and gives its slot back (the scheduler resumes it as a
+  // main job from where it stopped). False when no rider holds a slot.
+  bool preempt_rider() {
+    int victim = -1;
+    for (int id = 0; id < int(riders_.size()); ++id) {
+      const RiderSession& r = riders_[std::size_t(id)];
+      if (r.slot >= 0 && (victim < 0 || r.t_prefill_start > riders_[std::size_t(victim)].t_prefill_start)) victim = id;
+    }
+    if (victim < 0) return false;
+    RiderSession& r = riders_[std::size_t(victim)];
+    if (!r.prefill_done) {  // nothing emitted yet: back to the queue as it was
+      r.prefill_done = true;
+      r.generated = 0;
+      r.pending_out.clear();
+    }
+    r.finished = true;
+    r.clipped = true;
+    r.stats.decode_seconds = seconds_since(r.t_decode_start);
+    spdlog::info("rider {} preempted for main-context memory after {} tokens", victim, r.generated);
+    release_rider(victim);
+    return true;
+  }
+
+  void enable_riders() {
+    const int riders = std::clamp(options_.batch_slots - 1, 1, 6);
+    if (!spec_ || flash_ || options_.suffix_draft) {
+      spdlog::warn("batched decode needs --spec without DFlash2 or suffix drafts: serving one request at a time");
+      return;
+    }
+    const int slot_ctx = std::clamp(options_.slot_ctx, 2 * kRiderReserve, options_.max_ctx);
+    try {
+      rt_.enable_riders(riders, slot_ctx);
+      if (!spec_->enable_batch()) return;
+    } catch (const std::exception& e) {
+      cudaGetLastError();
+      spdlog::warn("batched decode disabled: {}", e.what());
+      return;
+    }
+    riders_.assign(std::size_t(riders), RiderSession{});
+    slot_owner_.assign(std::size_t(riders), -1);
+    rider_logits_ = DeviceBuffer(std::size_t(UNPADDED_VOCAB) * sizeof(float));
+    rider_sampled_ = DeviceBuffer(kernels::kMaxRiders * sizeof(std::int32_t));
+    batch_hooks_.begin = [this](RiderInputs& in) { return batch_begin(in); };
+    batch_hooks_.end = [this](std::span<const std::int32_t> t) { batch_end(t); };
+    spdlog::info("batched decode: {} requests at once (main + {} riders, slot context {}, VRAM floor {} MiB, {} {:.0f} MiB free)",
+                 riders + 1, riders, slot_ctx, options_.vram_floor_mib, vram_from_nvml() ? "NVML" : "cudaMemGetInfo",
+                 double(vram_free_bytes()) / 1048576.0);
+  }
+
+  std::size_t rider_keep_free() const {
+    return (std::size_t(std::max(0, options_.vram_floor_mib)) << 20) + (std::size_t(64) << 20);
+  }
+  bool vram_fits(std::size_t bytes) const { return vram_free_bytes() >= bytes + rider_keep_free(); }
+  // free VRAM the expert tier leaves: the floor plus room for transient allocations (images, workspaces)
+  std::size_t tier_keep_free() const {
+    const char* e = std::getenv("INGINE_TIER_HEADROOM_MIB");
+    const std::size_t headroom = std::size_t(e ? std::max(0, std::atoi(e)) : 192) << 20;
+    return (std::size_t(std::max(0, options_.vram_floor_mib)) << 20) + headroom;
+  }
+  int riders_active() const {
+    int n = 0;
+    for (const RiderSession& r : riders_) n += r.active;
+    return n;
+  }
+
+ public:
+  // Idle time (nothing queued or running): grow the expert tier into free VRAM, a bounded batch per call.
+  bool idle_work() override {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (!tier_enabled_ || riders_active() > 0) return false;
+    return rt_.tier_fill(tier_keep_free(), 48) > 0;
+  }
+
+ private:
+
+  int slots_held() const {
+    int n = 0;
+    for (int o : slot_owner_) n += o >= 0;
+    return n;
+  }
+
+  // a token sampled for a rider (prefill's first token or a decode row): emitted, and the next input
+  void rider_emit(RiderSession& s, std::int32_t tok) {
+    if (s.generated < int(s.forced.size())) tok = s.forced[std::size_t(s.generated)];
+    ++s.generated;
+    s.stats.generated_tokens = s.generated;
+    s.pending_tok = tok;
+    s.pending_out.push_back(tok);
+    const bool stop = std::find(s.stop_ids.begin(), s.stop_ids.end(), tok) != s.stop_ids.end();
+    if (s.generated >= s.max_new_tokens || stop) {
+      s.finished = true;
+      s.clipped = !stop && s.max_new_tokens < s.requested_tokens;
+      s.stats.decode_seconds = seconds_since(s.t_decode_start);
+    }
+  }
+
+  // The decoding riders' inputs in slot order (slots [0, d)), at most `limit`; maps more cache rows when a rider's
+  // next position needs them (a rider that cannot grow ends as clipped).
+  int rider_inputs(RiderInputs& in, int limit) {
+    for (int slot = 0; slot < int(slot_owner_.size()); ++slot) {
+      const int id = slot_owner_[std::size_t(slot)];
+      if (id < 0) continue;
+      RiderSession& s = riders_[std::size_t(id)];
+      if (!s.prefill_done || s.finished || s.next_pos + 1 <= s.rows) continue;
+      const int rows = std::min(rt_.slot_ctx(), s.rows + kRiderReserve);
+      State& st = rt_.rider_state(slot);
+      if (tier_enabled_) rt_.tier_release(slot_bytes(st, rows) - slot_bytes(st, s.rows), rider_keep_free());
+      bool grown = rows > s.next_pos && vram_fits(slot_bytes(st, rows) - slot_bytes(st, s.rows));
+      if (grown) {
+        try {
+          st.ensure_full_rows(rows);
+          s.rows = rows;
+        } catch (const std::exception& e) {
+          cudaGetLastError();
+          grown = false;
+        }
+      }
+      if (!grown) {  // the slot is full: the scheduler continues the request as a main job
+        s.finished = true;
+        s.clipped = true;
+        s.stats.decode_seconds = seconds_since(s.t_decode_start);
+        release_rider(id);
+      }
+    }
+    int n = 0;
+    for (int slot = 0; slot < int(slot_owner_.size()) && n < limit; ++slot) {
+      const int id = slot_owner_[std::size_t(slot)];
+      if (id < 0) break;
+      RiderSession& s = riders_[std::size_t(id)];
+      if (!s.prefill_done || s.finished) break;  // decoding riders come first, in slots [0, d)
+      in[n].token = s.pending_tok;
+      in[n].position = s.next_pos;
+      in[n].params = head::SamplingParams{s.sampling.temperature, s.sampling.top_k, s.sampling.top_p};
+      in[n].rng = &s.rng;
+      ++n;
+    }
+    return n;
+  }
+
+  // SpecLoop hooks (worker thread, inside generate()). Before a main round: the scheduler admits / cancels riders
+  // and takes their output (a new rider's prefill runs here and vacates the arena lend), the lend is restored, and
+  // the decoding riders ride along (at most the widest batch the runtime captured).
+  int batch_begin(RiderInputs& in) {
+    if (on_decode_round) on_decode_round();
+    rt_.populate_prefill_lend();
+    return rider_inputs(in, rt_.riders_max());
+  }
+
+  // After a round with n riders: rider i (slot i) gets its sampled token; riders that end give their slot back.
+  void batch_end(std::span<const std::int32_t> tokens) {
+    std::vector<int> ended;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+      const int id = slot_owner_.at(i);
+      RiderSession& s = riders_[std::size_t(id)];
+      ++s.next_pos;
+      ++s.stats.spec_rounds;
+      rider_emit(s, tokens[i]);
+      if (s.finished) ended.push_back(id);
+    }
+    for (int id : ended) release_rider(id);
+  }
+
+  // Frees a rider's slot and moves the others down so that decoding riders hold slots [0, d) and a prefilling one
+  // slot d (state copies on the stream; the stream is idle before any slot is unmapped).
+  void release_rider(int id) {
+    RiderSession& r = riders_.at(std::size_t(id));
+    if (r.slot < 0) return;
+    const cudaStream_t stream = rt_.stream();
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    slot_unmap(rt_.rider_state(r.slot));
+    slot_owner_[std::size_t(r.slot)] = -1;
+    r.slot = -1;
+    std::vector<int> order;  // holders: decoding first, then the prefilling one, each by current slot
+    for (int pass = 0; pass < 2; ++pass)
+      for (int slot = 0; slot < int(slot_owner_.size()); ++slot) {
+        const int o = slot_owner_[std::size_t(slot)];
+        if (o >= 0 && (riders_[std::size_t(o)].prefill_done != (pass == 1))) order.push_back(o);
+      }
+    for (int want = 0; want < int(order.size()); ++want) {
+      RiderSession& s = riders_[std::size_t(order[std::size_t(want)])];
+      if (s.slot == want) continue;
+      State& dst = rt_.rider_state(want);
+      State& src = rt_.rider_state(s.slot);
+      slot_map(dst, s.rows, stream);
+      slot_copy(dst, src, s.rows, stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      slot_unmap(src);
+      slot_owner_[std::size_t(s.slot)] = -1;
+      slot_owner_[std::size_t(want)] = order[std::size_t(want)];
+      s.slot = want;
+    }
+  }
+
   // The images of a prompt lie inside it, in order and without overlap, and cover exactly its negative ids
   // (an image token's id; anything else negative would index outside the embedding table). Returns their tokens.
   int check_images(const Prompt& prompt) const {
@@ -588,6 +831,7 @@ class EngineGenerator final : public Generator {
         break;
       }
       tokens_in_state_.push_back(token);
+      if (rt_.state().elastic() && n + i + 3 > mapped_rows_) ensure_main_rows(n + i + 3);
       if (i + 2 < max_new_tokens) launch(n + i + 1);
       token = rt_.chain_token(n + i + 1);
     }
@@ -642,6 +886,10 @@ class EngineGenerator final : public Generator {
     } else {
       park_live();
       reset_state(st, stream);
+      if (st.elastic()) {  // a new conversation: cache rows beyond what this request maps now go back
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        st.shrink_full_rows(std::max<int>(int(n) + 8 + kMainStep, st.length));
+      }
       if (drafter_) drafter_->reset();
       if (flash_) flash_->reset();
       tokens_in_state_.clear();
@@ -675,7 +923,7 @@ class EngineGenerator final : public Generator {
         stats.reused_tokens = int(start);
         return false;
       }
-      const bool want_yield = rt_.short_slot_ctx() > 0 && should_yield_prefill && should_yield_prefill();
+      const bool want_yield = !riders_.empty() && should_yield_prefill && should_yield_prefill(int(n - s));
       const std::size_t step_chunk = want_yield ? yield_chunk : chunk;
       const int T = int(std::min(step_chunk, n - s));
       const auto t_chunk = std::chrono::steady_clock::now();
@@ -760,7 +1008,7 @@ class EngineGenerator final : public Generator {
         flash_->commit(need_flash_chunk ? static_cast<const __nv_bfloat16*>(taps_.p) : nullptr, T, int(s), false,
                        int(n));
       s = chunk_end;
-      if (s < n && rt_.short_slot_ctx() > 0 && should_yield_prefill && should_yield_prefill() && on_prefill_yield) {
+      if (s < n && !riders_.empty() && should_yield_prefill && should_yield_prefill(int(n - s)) && on_prefill_yield) {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         // Any image whose tokens all precede s has already been consumed; release its buffer before yielding.
         while (!encoded.empty() && std::size_t(encoded.front().image->pos + encoded.front().image->tokens()) <= s) {
@@ -964,23 +1212,6 @@ class EngineGenerator final : public Generator {
     return *static_cast<const std::int32_t*>(host_token_.data());
   }
 
-  struct ShortSession {
-    std::vector<std::int32_t> prompt, forced, stop_ids;
-    int max_new_tokens = 0;
-    Sampling sampling;
-    head::SamplerRng rng;
-    GenerateStats stats;
-    std::chrono::steady_clock::time_point t_prefill_start;
-    std::chrono::steady_clock::time_point t_decode_start;
-    int prefill_pos = 0;
-    int generated = 0;
-    int next_pos = 0;
-    std::int32_t pending_tok = 0;
-    bool prefill_done = false;
-    bool finished = false;
-    bool active = false;
-  };
-
   RuntimeOptions options_;
   std::unique_ptr<Runtime> runtime_;
   Runtime& rt_;
@@ -988,18 +1219,24 @@ class EngineGenerator final : public Generator {
   std::unique_ptr<Drafter> drafter_;
   std::unique_ptr<DFlash2> flash_;  // declared before spec_: the loop holds a pointer to it
   std::unique_ptr<SpecLoop> spec_;
+  std::vector<RiderSession> riders_;  // by rider id (empty: batched decode off)
+  std::vector<int> slot_owner_;       // physical slot -> rider id (-1: free)
+  BatchHooks batch_hooks_;
+  int mapped_rows_ = 0;  // elastic main cache rows mapped (cached for the per-token check)
+  bool tier_enabled_ = false;
+  std::chrono::steady_clock::time_point last_refusal_log_{};
+  DeviceBuffer rider_logits_, rider_sampled_;
+  PinnedHostBuffer rider_host_{kernels::kMaxRiders * sizeof(std::int32_t)};
   std::unique_ptr<VisionEncoder> vision_;  // image input (RuntimeOptions::vision)
   ImageEmbedCache image_embed_cache_;      // host RAM LRU cache for encoded vision rows
   DeviceBuffer extra_lend_;                // permanent reclaimed-scratch pool for extra GPU decode experts
-  DeviceBuffer chunk_tokens_, logits_, short_logits_, token_, taps_;
+  DeviceBuffer chunk_tokens_, logits_, token_, taps_;
   PinnedHostBuffer host_token_;
   // prompt checkpoint (save_checkpoint) and the prompt it holds (empty: none)
   std::unique_ptr<PinnedHostBuffer> checkpoint_;
   std::size_t checkpoint_drafter_ = 0, checkpoint_logits_ = 0;  // byte offsets in checkpoint_
   std::vector<std::int32_t> checkpoint_ids_;
   std::vector<std::int32_t> tokens_in_state_;
-  std::vector<std::int32_t> short_tokens_in_state_;
-  ShortSession short_session_;
   std::vector<Parked> parked_;
   std::size_t park_budget_ = 0;  // bytes
   std::uint64_t clock_ = 0;      // last use of a parked conversation

@@ -4,6 +4,7 @@
 #include "model/runtime.h"
 
 #include "core/device.h"
+#include "core/vram.h"
 #include "kernels/common/value4.h"
 #include "kernels/moe/moe.h"
 
@@ -159,11 +160,8 @@ void Runtime::init() {
 
 Runtime::~Runtime() {
   if (stream_) cudaStreamSynchronize(stream_);
-  if (short_graph_) {
-    cudaGraphExecDestroy(short_graph_);
-    short_graph_ = nullptr;
-  }
-  short_decoder_.reset();
+  for (auto& [n, exec] : rider_graphs_) cudaGraphExecDestroy(exec);
+  rider_graphs_.clear();
   for (auto& [m, exec] : graphs_) cudaGraphExecDestroy(exec);
   graphs_.clear();
   decoder_.reset();
@@ -367,12 +365,12 @@ void Runtime::save_verify(int P, int m) {
   verify_save(state_ptrs(), backup_, nullptr, P, m, stream_);
 }
 
-void Runtime::rollback(int P, int commit, int m) {
+void Runtime::rollback(int P, int commit, int m, int hist_rows) {
   if (commit == m) return;
   if (commit < 1 || commit > m) throw std::invalid_argument("rollback: commit out of range");
-  const Buffers& b = buffers(m);
+  const Buffers& b = buffers(hist_rows > 0 ? hist_rows : m);
   const float* hist[4] = {ptr<float>(b.hist_k), ptr<float>(b.hist_v), ptr<float>(b.hist_attn), ptr<float>(b.hist_mlp)};
-  verify_rollback(state_ptrs(), backup_, hist, nullptr, P, nullptr, commit, m, stream_);
+  verify_rollback(state_ptrs(), backup_, hist, nullptr, P, nullptr, commit, m, stream_, hist_rows);
 }
 
 void Runtime::record_step(int m, cudaStream_t stream) {
@@ -433,8 +431,9 @@ void Runtime::record_rollback(int m, const std::int32_t* accepted, cudaStream_t 
 }
 
 GraphExec Runtime::capture_switch(const std::function<void(cudaStream_t, cudaGraphConditionalHandle)>& head,
-                                  const std::function<void(cudaStream_t, int)>& branch) {
+                                  const std::function<void(cudaStream_t, int)>& branch, std::span<const int> widths_in) {
   if (verify_widths_.empty()) throw std::logic_error("capture_switch needs the speculative widths (options.spec)");
+  const std::vector<int> widths = widths_in.empty() ? verify_widths_ : std::vector<int>(widths_in.begin(), widths_in.end());
   const cudaStream_t s = capture_stream_;
   cudaGraph_t graph = nullptr;
   CUDA_CHECK(cudaGraphCreate(&graph, 0));
@@ -471,14 +470,14 @@ GraphExec Runtime::capture_switch(const std::function<void(cudaStream_t, cudaGra
     p.type = cudaGraphNodeTypeConditional;
     p.conditional.handle = handle;
     p.conditional.type = cudaGraphCondTypeSwitch;
-    p.conditional.size = unsigned(verify_widths_.size());
+    p.conditional.size = unsigned(widths.size());
     cudaGraphNode_t node = nullptr;
     CUDA_CHECK(cudaGraphAddNode(&node, g, deps, edges, n, &p));
     bodies = p.conditional.phGraph_out;
     CUDA_CHECK(cudaStreamUpdateCaptureDependencies(s, &node, nullptr, 1, cudaStreamSetCaptureDependencies));
   });
-  for (std::size_t i = 0; i < verify_widths_.size(); ++i)
-    captured(bodies[i], [&] { branch(s, verify_widths_[i]); });
+  for (std::size_t i = 0; i < widths.size(); ++i)
+    captured(bodies[i], [&] { branch(s, widths[i]); });
 
   cudaGraphExec_t exec = nullptr;
   CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
@@ -595,7 +594,6 @@ void Runtime::setup_prefill_lend(void* arena, std::size_t arena_bytes, void* ext
   if (total_lent == 0) return;
 
   std::array<kernels::moe::ExpertLend, LAYERS> table{};
-  std::array<kernels::moe::ExpertLend, LAYERS> perm_table{};
   char* dst_extra = static_cast<char*>(extra);
   char* dst_arena = static_cast<char*>(arena);
   int layers_lent = 0, perm_experts = 0, arena_experts = 0;
@@ -629,82 +627,255 @@ void Runtime::setup_prefill_lend(void* arena, std::size_t arena_bytes, void* ext
     table[l].w13_scale = carve_copy(dst, perm, ex.w13_scale, first, count, b13s[l], true);
     table[l].w2 = carve_copy(dst, perm, ex.w2, first, count, b2[l], false);
     table[l].w2_scale = carve_copy(dst, perm, ex.w2_scale, first, count, b2s[l], true);
-    if (perm) perm_table[l] = table[l];
   }
   const std::size_t used_extra = extra ? std::size_t(dst_extra - static_cast<char*>(extra)) : 0;
   const std::size_t used_arena = arena ? std::size_t(dst_arena - static_cast<char*>(arena)) : 0;
   if (used_extra > extra_bytes || used_arena > arena_bytes)
     throw std::logic_error("setup_prefill_lend: exceeded pool capacity");
   lend_total_ = total_lent;
+  lend_n_ = lend_n;
   CUDA_CHECK(cudaMemcpy(decoder_->lend_table(), table.data(), sizeof(table), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemset(decoder_->lend_active(), 0, sizeof(int)));
-  if (short_decoder_) {
-    // Short slot uses ONLY permanent extra_lend_ experts (never arena_) so mid-prefill yield decode
-    // never aliases Prefiller::arena_ and pays zero lend-copy overhead at yield boundaries.
-    CUDA_CHECK(cudaMemcpy(short_decoder_->lend_table(), perm_table.data(), sizeof(perm_table), cudaMemcpyHostToDevice));
-    const int active = perm_experts > 0 ? 1 : 0;
-    CUDA_CHECK(cudaMemcpy(short_decoder_->lend_active(), &active, sizeof(int), cudaMemcpyHostToDevice));
-  }
   spdlog::info("prefill arena lend: +{} decode experts across {} layers (arena: +{} / {:.1f}/{:.1f} MiB, permanent: +{} / {:.1f}/{:.1f} MiB)",
                total_lent, layers_lent, arena_experts, double(used_arena) / (1024.0 * 1024.0),
                double(arena_bytes) / (1024.0 * 1024.0), perm_experts, double(used_extra) / (1024.0 * 1024.0),
                double(extra_bytes) / (1024.0 * 1024.0));
 }
 
-std::size_t Runtime::short_slot_estimate_bytes(int short_ctx) const {
-  if (short_ctx <= 0) return 0;
-  const std::size_t ring_elem = state_.ring_fp8 ? 1 : 2;
-  const std::size_t rings = 2 * std::size_t(NUM_SLIDING_VISITS) * WINDOW * KV_DIM * ring_elem +
-                            std::size_t(NUM_SLIDING_VISITS) * WINDOW * sizeof(std::int64_t);
-  const std::size_t k_row = options_.kv_k4 ? std::size_t(KV_HEADS) * kernels::value4::kHeadBytes
-                                           : std::size_t(KV_DIM) * (options_.kv_fp8 ? 1 : 2);
-  const std::size_t v_row = options_.kv_v4 ? std::size_t(KV_HEADS) * kernels::value4::kHeadBytes
-                                           : std::size_t(KV_DIM) * (options_.kv_fp8 ? 1 : 2);
-  const std::size_t full_kv = std::size_t(NUM_FULL_VISITS) * std::size_t(short_ctx) * (k_row + v_row);
-  const std::size_t convs = std::size_t(NUM_VISITS) * (CONV_K - 1) * (2 * KV_DIM + 2 * HIDDEN) * sizeof(float);
-  // 24 MiB covers short Decoder workspace, width-1 CUDA graph nodes, and short logits buffer.
-  return rings + full_kv + convs + (24u << 20);
+void Runtime::setup_tier() {
+  tier_steps_.clear();
+  tier_refs_.assign(weights_.tiered.size(), {});
+  tier_next_ = 0;
+  for (std::size_t b = 0; b < weights_.tiered.size(); ++b)
+    tier_refs_[b].assign(weights_.tiered[b].tail_chunks(), 0);
+  struct Tensors {
+    int buf[4];
+    std::size_t eb[4];
+  };
+  std::array<Tensors, LAYERS> tl{};
+  std::array<bool, LAYERS> tiered_layer{};
+  for (int l = 0; l < LAYERS; ++l) {
+    const Experts& ex = weights_.layers[l].experts;
+    if (ex.gguf() || weights_.experts_keep[l] <= weights_.experts_hot[l]) continue;
+    const Tensor* ts[4] = {&ex.w13, &ex.w13_scale, &ex.w2, &ex.w2_scale};
+    bool all = true;
+    for (int k = 0; k < 4; ++k) {
+      auto it = std::find_if(weights_.tiered.begin(), weights_.tiered.end(),
+                             [&](const TieredBuffer& t) { return t.data() == ts[k]->data; });
+      if (it == weights_.tiered.end()) {
+        all = false;
+        break;
+      }
+      tl[l].buf[k] = int(it - weights_.tiered.begin());
+      tl[l].eb[k] = ts[k]->bytes() / EXPERTS;
+    }
+    tiered_layer[l] = all;
+  }
+  // water-fill: the next expert goes to the layer with the fewest VRAM experts per decode visit (loop layers run
+  // three times per token), after its hot and lent experts
+  std::array<int, LAYERS> next{};
+  for (int l = 0; l < LAYERS; ++l) next[l] = weights_.experts_hot[l] + lend_n_[l];
+  for (;;) {
+    int best = -1;
+    double best_score = 1e30;
+    for (int l = 0; l < LAYERS; ++l) {
+      if (!tiered_layer[l] || next[l] >= weights_.experts_keep[l]) continue;
+      const double score = double(next[l]) / (is_loop_layer(l) ? 3.0 : 1.0);
+      if (score < best_score) best_score = score, best = l;
+    }
+    if (best < 0) break;
+    const int e = next[best]++;
+    TierStep step;
+    for (int k = 0; k < 4; ++k) {
+      const TieredBuffer& t = weights_.tiered[std::size_t(tl[best].buf[k])];
+      const std::size_t g = TieredBuffer::granularity();
+      const std::size_t lo = std::max(std::size_t(e) * tl[best].eb[k], t.device_bytes());
+      const std::size_t hi = std::size_t(e + 1) * tl[best].eb[k];
+      for (std::size_t off = lo; off < hi; off = (off / g + 1) * g) {
+        const std::size_t c = (off - t.device_bytes()) / g;
+        if (c < t.tail_chunks()) step.chunks.emplace_back(tl[best].buf[k], std::uint32_t(c));
+      }
+    }
+    if (!step.chunks.empty()) tier_steps_.push_back(std::move(step));
+  }
 }
 
-void Runtime::enable_short_slot(int short_ctx) {
-  if (short_ctx < 64 || short_ctx > options_.max_ctx)
-    throw std::invalid_argument("short_slot_ctx must be in 64..max_ctx");
-  if (short_graph_) {
-    cudaGraphExecDestroy(short_graph_);
-    short_graph_ = nullptr;
+std::size_t Runtime::tier_bytes() const {
+  std::size_t n = 0;
+  for (const TieredBuffer& t : weights_.tiered) n += t.promoted_chunks() * TieredBuffer::granularity();
+  return n;
+}
+
+int Runtime::tier_fill(std::size_t keep_free, int max_steps) {
+  if (tier_next_ >= int(tier_steps_.size()) || max_steps <= 0) return 0;
+  const std::size_t g = TieredBuffer::granularity();
+  CUDA_CHECK(cudaDeviceSynchronize());
+  int done = 0;
+  std::size_t free = vram_free_bytes();
+  while (done < max_steps && tier_next_ < int(tier_steps_.size())) {
+    const TierStep& step = tier_steps_[std::size_t(tier_next_)];
+    std::size_t need = 0;
+    for (const auto& [b, c] : step.chunks) need += tier_refs_[std::size_t(b)][c] == 0 ? g : 0;
+    if (free < keep_free + need) break;
+    std::size_t k = 0;
+    try {
+      for (; k < step.chunks.size(); ++k) {
+        const auto& [b, c] = step.chunks[k];
+        if (tier_refs_[std::size_t(b)][c]++ == 0) weights_.tiered[std::size_t(b)].promote(c, stream_);
+      }
+    } catch (const std::exception& e) {
+      cudaGetLastError();
+      tier_refs_[std::size_t(step.chunks[k].first)][step.chunks[k].second]--;  // the failed chunk
+      for (std::size_t j = 0; j < k; ++j) {                                      // undo the step's others
+        const auto& [b, c] = step.chunks[j];
+        if (--tier_refs_[std::size_t(b)][c] == 0) weights_.tiered[std::size_t(b)].demote(c);
+      }
+      spdlog::warn("expert tier: promotion stopped ({})", e.what());
+      break;
+    }
+    ++tier_next_;
+    ++done;
+    free = free > need ? free - need : 0;
+    if (done % 32 == 0) free = vram_free_bytes();  // re-read now and then (other processes)
   }
-  short_decoder_.reset();
-  short_state_ = make_state(short_ctx, options_.kv_fp8, options_.kv_v4, false, options_.kv_k4);
-  short_decoder_ = std::make_unique<Decoder>(weights_, ablation_, short_state_, true);
-  Buffers& b = buffers(1);
-  // Warm up outside capture so pointer tables & kernel attributes are initialized, then capture width-1 graph.
-  for (int i = 0; i < 2; ++i) short_decoder_->decode(b, pos(), false, stream_, nullptr);
-  CUDA_CHECK(cudaStreamSynchronize(stream_));
-  cudaGraph_t graph = nullptr;
-  CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+  return done;
+}
+
+std::size_t Runtime::tier_release(std::size_t need, std::size_t keep_free) {
+  if (tier_next_ == 0) return 0;
+  std::size_t free = vram_free_bytes();
+  if (free >= need + keep_free) return 0;
+  const std::size_t g = TieredBuffer::granularity();
+  CUDA_CHECK(cudaDeviceSynchronize());
+  std::size_t released = 0;
+  while (tier_next_ > 0 && free + released < need + keep_free) {
+    const TierStep& step = tier_steps_[std::size_t(--tier_next_)];
+    for (const auto& [b, c] : step.chunks)
+      if (--tier_refs_[std::size_t(b)][c] == 0) {
+        weights_.tiered[std::size_t(b)].demote(c);
+        released += g;
+      }
+  }
+  return released;
+}
+
+std::vector<int> Runtime::batch_widths(int n) const {
+  std::vector<int> w;
+  for (int x : {2, 4, 8 - n})
+    if (x >= 2 && x + n <= kMaxWidth && std::find(w.begin(), w.end(), x) == w.end()) w.push_back(x);
+  std::sort(w.begin(), w.end());
+  return w;
+}
+
+namespace {
+RiderRows rider_rows(std::vector<State>& states, const DeviceBuffer& pos, int split, int n) {
+  RiderRows r;
+  r.split = split;
+  r.n = n;
+  for (int i = 0; i < n; ++i) {
+    r.state[i] = &states[std::size_t(i)];
+    r.pos[i] = static_cast<const std::int64_t*>(pos.p) + i;
+  }
+  return r;
+}
+}  // namespace
+
+// Request slots for batched decode. Their states map no memory until a request takes the slot; here every one is
+// mapped briefly so each combined call width can run eagerly once (pointer tables, kernel attributes) before the
+// SpecLoop and the rider-only graphs capture them.
+void Runtime::enable_riders(int riders, int slot_ctx) {
+  if (riders < 1 || riders > 6) throw std::invalid_argument("riders must be in 1..6");
+  if (!options_.spec) throw std::invalid_argument("batched decode needs speculative decoding (verify calls)");
+  if (slot_ctx < 64 || slot_ctx > options_.max_ctx) throw std::invalid_argument("slot_ctx must be in 64..max_ctx");
+  slot_ctx_ = slot_ctx;
+  rider_states_.clear();
+  for (int i = 0; i < riders; ++i)
+    rider_states_.push_back(make_slot_state(slot_ctx, options_.kv_fp8, options_.kv_v4, options_.kv_k4));
+  rider_pos_ = DeviceBuffer(kernels::kMaxRiders * sizeof(std::int64_t));
+  rider_pos_.fill(0);
+  rider_tok_ = DeviceBuffer(kernels::kMaxRiders * sizeof(std::int32_t));
+  rider_tok_.fill(0);
+  rider_logits_ = DeviceBuffer(std::size_t(kernels::kMaxRiders) * UNPADDED_VOCAB * sizeof(float));
+  for (int m = 1; m <= kMaxWidth; ++m)
+    if (!buffers_.count(m)) {
+      buffers_.emplace(m, alias_buffers(buffers_base_, m));
+      buffers_.at(m).token = rm(token_.p, DType::I64, {m});
+    }
+  const Snapshot saved = snapshot();
   try {
-    short_decoder_->decode(b, pos(), false, stream_, nullptr);
+    for (State& st : rider_states_) slot_map(st, 16, stream_);
+    for (int n = 1; n <= riders; ++n) {
+      for (int m : batch_widths(n)) {
+        const RiderRows r = rider_rows(rider_states_, rider_pos_, m, n);
+        for (int i = 0; i < 2; ++i) decoder_->decode(buffers(m + n), pos(), true, stream_, nullptr, &r);
+      }
+      const RiderRows r = rider_rows(rider_states_, rider_pos_, 0, n);
+      for (int i = 0; i < 2; ++i) decoder_->decode(buffers(n), pos(), false, stream_, nullptr, &r);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
   } catch (...) {
-    cudaStreamEndCapture(stream_, &graph);
-    if (graph) cudaGraphDestroy(graph);
+    for (State& st : rider_states_) slot_unmap(st);
     throw;
   }
-  CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
-  cudaGraphExec_t exec = nullptr;
-  const cudaError_t err = cudaGraphInstantiate(&exec, graph, 0);
-  cudaGraphDestroy(graph);
-  CUDA_CHECK(err);
-  CUDA_CHECK(cudaGraphUpload(exec, stream_));
-  short_graph_ = exec;
-  reset_state(short_state_, stream_);
+  restore(saved);
   CUDA_CHECK(cudaStreamSynchronize(stream_));
-  short_slot_ctx_ = short_ctx;
+  for (State& st : rider_states_) slot_unmap(st);
+  for (int n = 1; n <= riders; ++n) {
+    cudaGraph_t graph = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+    try {
+      record_rider_step(n, stream_);
+    } catch (...) {
+      cudaStreamEndCapture(stream_, &graph);
+      if (graph) cudaGraphDestroy(graph);
+      throw;
+    }
+    CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
+    cudaGraphExec_t exec = nullptr;
+    const cudaError_t err = cudaGraphInstantiate(&exec, graph, 0);
+    cudaGraphDestroy(graph);
+    CUDA_CHECK(err);
+    CUDA_CHECK(cudaGraphUpload(exec, stream_));
+    rider_graphs_[n] = exec;
+  }
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
-const float* Runtime::run_short_step() {
-  if (!short_graph_) throw std::logic_error("short slot is not enabled");
-  CUDA_CHECK(cudaGraphLaunch(short_graph_, stream_));
-  return static_cast<const float*>(buffers(1).logits.data);
+void Runtime::set_rider_inputs(int n, const std::int32_t* tokens, const int* positions) {
+  if (n < 1 || n > riders_max()) throw std::invalid_argument("set_rider_inputs: rider count out of range");
+  model::set_rider_inputs(n, tokens, positions, static_cast<std::int32_t*>(rider_tok_.p),
+                          static_cast<std::int64_t*>(rider_pos_.p), stream_);
+}
+
+void Runtime::record_batch_step(int m, int n, cudaStream_t stream) {
+  if (n < 1 || n > riders_max() || m < 1 || m + n > kMaxWidth) throw std::invalid_argument("record_batch_step: bad shape");
+  rider_tokens(static_cast<const std::int32_t*>(rider_tok_.p), tokens(), m, n, stream);
+  const RiderRows r = rider_rows(rider_states_, rider_pos_, m, n);
+  Buffers& b = buffers(m + n);
+  decoder_->decode(b, pos(), true, stream, nullptr, &r);
+  CUDA_CHECK(cudaMemcpyAsync(rider_logits_.p, static_cast<const float*>(b.logits.data) + std::size_t(m) * UNPADDED_VOCAB,
+                             std::size_t(n) * UNPADDED_VOCAB * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+}
+
+void Runtime::record_rider_step(int n, cudaStream_t stream) {
+  rider_tokens(static_cast<const std::int32_t*>(rider_tok_.p), tokens(), 0, n, stream);
+  const RiderRows r = rider_rows(rider_states_, rider_pos_, 0, n);
+  Buffers& b = buffers(n);
+  decoder_->decode(b, pos(), false, stream, nullptr, &r);
+  CUDA_CHECK(cudaMemcpyAsync(rider_logits_.p, b.logits.data, std::size_t(n) * UNPADDED_VOCAB * sizeof(float),
+                             cudaMemcpyDeviceToDevice, stream));
+}
+
+void Runtime::run_rider_step(int n) {
+  auto it = rider_graphs_.find(n);
+  if (it == rider_graphs_.end()) throw std::invalid_argument("no rider graph for " + std::to_string(n) + " riders");
+  CUDA_CHECK(cudaGraphLaunch(it->second, stream_));
+}
+
+void Runtime::record_batch_rollback(int m, int n, const std::int32_t* accepted, cudaStream_t stream) {
+  const Buffers& b = buffers(m + n);
+  const float* hist[4] = {ptr<float>(b.hist_k), ptr<float>(b.hist_v), ptr<float>(b.hist_attn), ptr<float>(b.hist_mlp)};
+  verify_rollback(state_ptrs(), backup_, hist, pos(), 0, accepted, 0, m, stream, m + n);
 }
 
 void Runtime::populate_prefill_lend() {

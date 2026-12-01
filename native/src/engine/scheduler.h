@@ -62,6 +62,10 @@ class Job {
 
   std::atomic<bool> cancel_{false};
   std::atomic<bool> withdrawn_{false};  // the client left (Scheduler::withdraw)
+  // A rider job whose slot filled up continues as a main job: its prompt plus the tokens it already
+  // emitted, and their count (worker thread only).
+  std::vector<int32_t> resume_prompt_;
+  int resume_done_ = 0;
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::deque<int32_t> tokens_;
@@ -87,7 +91,7 @@ struct SchedulerCounters {
   std::atomic<std::uint64_t> completed{0}, cancelled{0}, failed{0}, rejected{0};
   std::atomic<std::uint64_t> ttft_count{0}, ttft_micros{0};
   std::atomic<std::uint64_t> prefill_micros{0}, decode_micros{0};
-  std::atomic<std::uint64_t> short_slot_yields{0}, short_slot_requests{0};
+  std::atomic<std::uint64_t> short_slot_yields{0}, short_slot_requests{0}, short_slot_resumed{0}, rider_rounds{0};
 };
 
 class Scheduler {
@@ -110,27 +114,45 @@ class Scheduler {
   void loop();
   void run(Job& job);
   void count_prompt(const model::GenerateStats& st);
-  bool is_short_eligible(const Job& job) const;
-  bool has_short_work() const;
-  void service_short_slot(double chunk_sec, bool drain_all);
+  bool is_rider_eligible(const Job& job) const;
+  bool has_rider_work() const;
+  // Riders (batched decode, Generator::rider_*). Yield: between chunks of a long prefill, within a time share.
+  // Drain: while no main job runs (stops when one waits). Round: before a main decode round (admit, prefill, take
+  // the tokens they decoded in the previous round; their decode rides along in the main round).
+  enum class RiderMode { Yield, Drain, Round };
+  void service_riders(double chunk_sec, RiderMode mode);
+  // Rider output: emits a batch of its tokens (stop ids, budget, cancel); true when the job is done.
+  bool emit_rider(int id, const std::vector<int32_t>& tokens);
+  void finish_rider(int id, const model::ShortStepResult* last);
+  void fail_rider(int id, const std::string& what);
+  int active_riders() const;  // under mutex_
 
   model::Generator& generator_;
   const std::vector<int32_t> stop_list_;
   const std::unordered_set<int32_t> stop_ids_;
   const int max_queue_;
-  const int short_slot_ctx_;
+  const int rider_slots_;
+  const int rider_ctx_;
+  static constexpr std::int64_t kRiderReserve = 1024;  // room a rider's prompt leaves for its answer in the slot
+  static constexpr int kYieldMinRemaining = 16384;     // main prefill tokens left below which riders wait for it
+  static constexpr int kMainHeadStart = 8;             // main tokens emitted before riders are admitted in its rounds
+  int main_emitted_ = 0;                               // tokens the running main job emitted (worker thread only)
   const int yield_chunk_;
   const int yield_share_;
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::deque<std::shared_ptr<Job>> waiting_;
   std::shared_ptr<Job> active_;
-  std::shared_ptr<Job> short_active_;
+  struct Rider {
+    std::shared_ptr<Job> job;
+    int emitted = 0;
+    bool first = true;
+    std::vector<int32_t> out;  // tokens emitted so far (a resume as a main job continues after them)
+  };
+  std::vector<Rider> riders_;  // by rider id; job guarded by mutex_, the rest worker thread only
   bool closed_ = false;
   SchedulerCounters counters_;
   bool prefill_counted_ = false;  // on_prefill_start ran for the running job (worker thread only)
-  int short_emitted_ = 0;         // worker thread only
-  bool short_first_ = true;       // worker thread only
   std::thread thread_;
 };
 
