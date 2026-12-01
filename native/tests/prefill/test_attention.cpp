@@ -125,6 +125,47 @@ bool run_attention(const char* name, const Inputs& in, const void* k_dev, const 
   return check_close(name, got, ref, 1.2e-2, 2e-4);
 }
 
+// Parity test for Mia 0034 inline relative bias: compares attention(rel16, rel_proj_t) directly against
+// materialized rel_logits + attention(rel) across BF16, FP8, FP8/V4, and sliding-window paths.
+bool run_attention_inline_rel(const char* name, const Inputs& in, const std::vector<uint16_t>& rel16,
+                              const std::vector<float>& rel_proj, const void* k_dev, const void* v_dev, bool fp8,
+                              const int* kpos_dev, const int4* bounds_dev, int L, int window, bool v4 = false) {
+  DeviceArray<uint16_t> q(in.q), d_rel16(rel16), d_rel_mat(size_t(in.T) * HQ * REL), d_rel_t(size_t(REL) * 16),
+      proj(in.proj), out_mat(size_t(in.T) * HQ * D), out_inl(size_t(in.T) * HQ * D);
+  DeviceArray<float> d_rel_proj(rel_proj);
+  pk::rel_logits(reinterpret_cast<const __nv_bfloat16*>(d_rel16.get()), d_rel_proj.get(), in.T,
+                 reinterpret_cast<__nv_bfloat16*>(d_rel_mat.get()), nullptr);
+  pk::transpose_rel_proj(d_rel_proj.get(), reinterpret_cast<__nv_bfloat16*>(d_rel_t.get()), nullptr);
+
+  pk::AttnParams p;
+  p.q = reinterpret_cast<const __nv_bfloat16*>(q.get());
+  p.k = k_dev, p.v = v_dev, p.kv_fp8 = fp8, p.kv_v4 = v4;
+  p.kpos = kpos_dev, p.bounds = bounds_dev, p.L = L;
+  p.T = in.T, p.pos0 = in.pos0, p.window = window;
+  p.proj = reinterpret_cast<const __nv_bfloat16*>(proj.get()), p.ld = PROJ_LD;
+
+  p.rel = reinterpret_cast<const __nv_bfloat16*>(d_rel_mat.get());
+  p.out = reinterpret_cast<__nv_bfloat16*>(out_mat.get());
+  pk::attention(p, nullptr);
+
+  p.rel = nullptr;
+  p.rel16 = reinterpret_cast<const __nv_bfloat16*>(d_rel16.get());
+  p.rel_proj_t = reinterpret_cast<const __nv_bfloat16*>(d_rel_t.get());
+  p.out = reinterpret_cast<__nv_bfloat16*>(out_inl.get());
+  pk::attention(p, nullptr);
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+
+  const auto m_bits = out_mat.download();
+  const auto i_bits = out_inl.download();
+  std::vector<float> got(i_bits.size());
+  std::vector<double> ref(m_bits.size());
+  for (size_t i = 0; i < i_bits.size(); ++i) {
+    got[i] = bf16_val(i_bits[i]);
+    ref[i] = bf16_val(m_bits[i]);
+  }
+  return check_close(name, got, ref, 1.2e-2, 2e-4);
+}
+
 bool full_case(Rng& rng, bool fp8, int pos0, int T, bool v4 = false) {
   const int L = pos0 + T, rows = L + 37;  // extra rows past L: never read
   std::vector<float> K(size_t(rows) * HK * D), V(K.size());
@@ -159,7 +200,14 @@ bool full_case(Rng& rng, bool fp8, int pos0, int T, bool v4 = false) {
   const Inputs in = make_inputs(rng, T, pos0);
   char name[96];
   std::snprintf(name, sizeof name, "full %s pos0=%d T=%d", v4 ? "fp8/v4" : fp8 ? "fp8" : "bf16", pos0, T);
-  return run_attention(name, in, kd.get(), vd.get(), fp8, nullptr, nullptr, L, 0, K, V, kpos, 1, v4);
+  bool ok = run_attention(name, in, kd.get(), vd.get(), fp8, nullptr, nullptr, L, 0, K, V, kpos, 1, v4);
+  std::vector<uint16_t> rel16(size_t(T) * HQ * 16);
+  for (auto& x : rel16) x = bf16_bits(float(rng.normal() * 0.7));
+  std::vector<float> rel_proj(16 * REL);
+  for (auto& x : rel_proj) x = float(rng.normal() * 0.5);
+  std::snprintf(name, sizeof name, "full inline_rel %s pos0=%d T=%d", v4 ? "fp8/v4" : fp8 ? "fp8" : "bf16", pos0, T);
+  ok &= run_attention_inline_rel(name, in, rel16, rel_proj, kd.get(), vd.get(), fp8, nullptr, nullptr, L, 0, v4);
+  return ok;
 }
 
 // Sliding visit: ring state before the chunk (ring_pos per slot), chunk keys, gathered rows.
@@ -246,6 +294,15 @@ bool sliding_case(Rng& rng, int pos0, int T, bool stale, int stride, bool fp8 = 
   char name[96];
   std::snprintf(name, sizeof name, "sliding %s pos0=%d T=%d%s", fp8 ? "fp8" : "bf16", pos0, T, stale ? " stale" : "");
   ok &= run_attention(name, in, kr.get(), vr.get(), fp8, kp.get(), bounds.get(), L, W, K, V, kpos, stride);
+  if (T <= 1200) {
+    std::vector<uint16_t> rel16(size_t(T) * HQ * 16);
+    for (auto& x : rel16) x = bf16_bits(float(rng.normal() * 0.7));
+    std::vector<float> rel_proj(16 * REL);
+    for (auto& x : rel_proj) x = float(rng.normal() * 0.5);
+    std::snprintf(name, sizeof name, "sliding inline_rel %s pos0=%d T=%d%s", fp8 ? "fp8" : "bf16", pos0, T,
+                  stale ? " stale" : "");
+    ok &= run_attention_inline_rel(name, in, rel16, rel_proj, kr.get(), vr.get(), fp8, kp.get(), bounds.get(), L, W);
+  }
 
   pk::ring_update(kr.get(), vr.get(), pos0, T, ring_k.get(), ring_v.get(), rpos.get(), fp8, nullptr);
   INGINE_TEST_CUDA(cudaDeviceSynchronize());

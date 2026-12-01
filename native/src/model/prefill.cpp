@@ -15,6 +15,8 @@
 #include "kernels/dense/dense.h"
 #include "kernels/prefill/prefill.h"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
@@ -87,31 +89,62 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   bounds_ = static_cast<int4*>(alloc_persist(std::size_t(kpos_rows_ / pk::kAttnKeyTile) * sizeof(int4)));
   for (auto& b : storage_) b.fill(0);  // gathered sliding rows past ring + chunk: never keys, kept finite
 
+  auto env_on = [](const char* name) {
+    const char* e = std::getenv(name);
+    return !e || std::atoi(e) != 0;
+  };
+  inline_rel_ = env_on("INGINE_PREFILL_INLINE_REL");
+  loop_tc_ = env_on("INGINE_PREFILL_LOOP_TC");
+  if (inline_rel_) {
+    rel_proj_t_ =
+        static_cast<__nv_bfloat16*>(alloc_persist(std::size_t(LAYERS) * REL_EXTENT * D_REL * sizeof(__nv_bfloat16)));
+    for (int l = 0; l < LAYERS; ++l) {
+      pk::transpose_rel_proj(f32p(w.layers[l].rel_proj), rel_proj_t_ + std::size_t(l) * REL_EXTENT * D_REL, stream_);
+    }
+  }
+
+  auto align256 = [](std::size_t n) { return (n + 255) / 256 * 256; };
+
   // All per-chunk scratch + stage_ live in one contiguous arena_ (idle during decode, lent for cold experts).
-  const std::size_t rel_elements = C * HEADS * REL_EXTENT;
+  const std::size_t rel_elements_legacy = C * HEADS * REL_EXTENT;
+  const std::size_t rel_elements = inline_rel_ ? 0 : rel_elements_legacy;
   const std::size_t projection_elements = C * PROJ_ROWS_FULL;
   const std::size_t q_elements = C * HEADS * HEAD_DIM;
   const std::size_t rel16_elements = C * HEADS * D_REL;
   const std::size_t attn_out_elements = C * HEADS * HEAD_DIM;
   const std::size_t phase2_elements =
       rel_elements + projection_elements + q_elements + rel16_elements + attn_out_elements;
+  const std::size_t phase2_elements_legacy =
+      rel_elements_legacy + projection_elements + q_elements + rel16_elements + attn_out_elements;
 
   const std::size_t mixf_elements = C * 3 * 2 * H;  // 3*C*H floats = 6*C*H bf16
   const std::size_t gate_inputs = C * 3 * 2 * H;
   const std::size_t gate_outputs = C * 4 * H;       // two FP32 rows per token, counted in BF16 elements
-  const std::size_t phase1_elements = mixf_elements + gate_inputs + gate_outputs;
+  const std::size_t phase1_elements_legacy = mixf_elements + gate_inputs + gate_outputs;
+  const std::size_t phase1_elements = loop_tc_ ? mixf_elements : phase1_elements_legacy;
 
-  const std::size_t expert_activations = C * TOP_K * INTER;
+  bool all_nvfp4_native = true;
+  for (int l = 0; l < LAYERS; ++l) {
+    const Experts& ex = w.layers[l].experts;
+    all_nvfp4_native &= (ex.fmt == ExpertFormat::NVFP4 && !ex.gguf());
+  }
+  const bool compact_act = all_nvfp4_native && pk::moe_fused_actq_active(0, std::max(max_chunk, 64));
+  const std::size_t fused_act_bytes =
+      align256(C * TOP_K * (INTER / 2)) + align256(C * TOP_K * (INTER / 16)) + 512;
+  const std::size_t small_act_bytes = std::size_t(std::min(max_chunk, 64)) * TOP_K * INTER * 2;
+  const std::size_t expert_activations_legacy = C * TOP_K * INTER;
+  const std::size_t expert_activations =
+      compact_act ? (std::max(fused_act_bytes, small_act_bytes) + 1) / 2 : expert_activations_legacy;
   const std::size_t expert_outputs = C * TOP_K * H;
   const std::size_t moe_sum_elements = C * H;
   const std::size_t phase3_elements = expert_activations + expert_outputs + moe_sum_elements;
+  const std::size_t phase3_elements_legacy = expert_activations_legacy + expert_outputs + moe_sum_elements;
   static_assert(H % 2 == 0);
   const std::size_t phase_elements = std::max({phase1_elements, phase2_elements, phase3_elements});
+  const std::size_t phase_elements_legacy =
+      std::max({phase1_elements_legacy, phase2_elements_legacy, phase3_elements_legacy});
 
-  const bool fp8_dense_env = [] {
-    const char* e = std::getenv("INGINE_PREFILL_FP8_DENSE");
-    return !e || std::atoi(e) != 0;
-  }();
+  const bool fp8_dense_env = env_on("INGINE_PREFILL_FP8_DENSE");
   fp8_dense_ = w.dense_fp8 && fp8_dense_env;
   const std::size_t wscratch_elements =
       (w.dense_fp8 && !fp8_dense_) ? std::max(std::size_t(PROJ_ROWS_FULL) * H, std::size_t(H) * HEADS * HEAD_DIM) : 0;
@@ -120,19 +153,26 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
       ((std::max(std::size_t(3) * C * H, C * HEADS * HEAD_DIM) / 32 + 255) / 256) * 256 + 256;
   const std::size_t moe_up_q_bytes = C * (H / 2) + ((C * (H / 16) + 255) / 256) * 256 + C * 4 + 512;
   const std::size_t moe_dn_q_bytes =
+      compact_act ? 0 : C * TOP_K * (INTER / 2) + ((C * TOP_K * (INTER / 16) + 255) / 256) * 256 + C * TOP_K * 4 + 512;
+  const std::size_t moe_dn_q_bytes_legacy =
       C * TOP_K * (INTER / 2) + ((C * TOP_K * (INTER / 16) + 255) / 256) * 256 + C * TOP_K * 4 + 512;
   qbuf_bytes_ = std::max({dense_q_bytes, moe_up_q_bytes, moe_dn_q_bytes});
+  const std::size_t qbuf_bytes_legacy = std::max({dense_q_bytes, moe_up_q_bytes, moe_dn_q_bytes_legacy});
 
-  auto align256 = [](std::size_t n) { return (n + 255) / 256 * 256; };
   std::size_t arena_total = 0;
   auto plan_bytes = [&](std::size_t bytes) { arena_total += align256(bytes); };
   for (int i = 0; i < 9; ++i) plan_bytes(C * H * 4);  // B0, B1, B2[0..1], E[0..1], hid, part, y
   plan_bytes(3 * C * H * 2);                          // xin
   plan_bytes(C * H * 2);                              // xm
   plan_bytes(C * H * 2);                              // xf
-  plan_bytes(4 * C * H * 4);                          // msgs
+  if (loop_tc_) {
+    plan_bytes(4 * C * sizeof(float2));               // msg_coef
+    plan_bytes(4 * C * sizeof(float));                // msg_inv
+  } else {
+    plan_bytes(4 * C * H * 4);                        // msgs
+  }
   plan_bytes(phase_elements * 2);                     // phase
-  plan_bytes(3 * C * GATE_RANK * 2);                  // g16
+  if (!loop_tc_) plan_bytes(3 * C * GATE_RANK * 2);   // g16
   plan_bytes(C * EXPERTS * 4);                        // router_logits
   plan_bytes(C * TOP_K * 4);                          // wts
   plan_bytes(C * TOP_K * 4);                          // idx
@@ -146,8 +186,19 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   plan_bytes(C * 8);                                  // ids
   if (stage_bytes_) plan_bytes(stage_bytes_);         // stage
 
+  const std::size_t legacy_extra =
+      (loop_tc_ ? (align256(4 * C * H * 4) + align256(3 * C * GATE_RANK * 2) - align256(4 * C * sizeof(float2)) -
+                   align256(4 * C * sizeof(float)))
+                : 0) +
+      (align256(phase_elements_legacy * 2) - align256(phase_elements * 2)) +
+      (align256(qbuf_bytes_legacy) - align256(qbuf_bytes_));
+  reclaimed_bytes_ = legacy_extra;
+
   arena_ = DeviceBuffer(arena_total);
   arena_.fill(0);
+  spdlog::info("prefill arena: {:.1f} MiB (reclaimed {:.1f} MiB vs baseline; inline_rel={} loop_tc={} compact_act={})",
+               double(arena_total) / (1024.0 * 1024.0), double(reclaimed_bytes_) / (1024.0 * 1024.0),
+               inline_rel_ ? 1 : 0, loop_tc_ ? 1 : 0, compact_act ? 1 : 0);
   char* cur = static_cast<char*>(arena_.p);
   auto alloc = [&](std::size_t bytes) -> void* {
     void* p = cur;
@@ -165,27 +216,50 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   E_[0] = f32(C * H), E_[1] = f32(C * H), E_[2] = E_[0];
   hid_ = f32(C * H), part_ = f32(C * H), y_ = f32(C * H), y2_ = y_;
   xin_ = bf16(3 * C * H), xm_ = bf16(C * H), xf_ = bf16(C * H);
-  msgs_ = f32(4 * C * H);
+  if (loop_tc_) {
+    msgs_ = nullptr;
+    msg_coef_ = static_cast<float2*>(alloc(4 * C * sizeof(float2)));
+    msg_inv_ = f32(4 * C);
+  } else {
+    msgs_ = f32(4 * C * H);
+    msg_coef_ = nullptr;
+    msg_inv_ = nullptr;
+  }
   auto* phase = bf16(phase_elements);
 
   mixf_ = reinterpret_cast<float*>(phase);
-  gin_ = phase + mixf_elements;
-  fpre_ = reinterpret_cast<float*>(gin_ + gate_inputs);
-  gpre_ = fpre_ + C * H;
+  if (!loop_tc_) {
+    gin_ = phase + mixf_elements;
+    fpre_ = reinterpret_cast<float*>(gin_ + gate_inputs);
+    gpre_ = fpre_ + C * H;
+  } else {
+    gin_ = nullptr;
+    fpre_ = nullptr;
+    gpre_ = nullptr;
+  }
   mixm_ = reinterpret_cast<float*>(phase);  // MLP mix/gates run before MoE
 
-  rel_ = phase;
-  proj_ = rel_ + rel_elements;
-  q_ = proj_ + projection_elements;
-  rel16_ = q_ + q_elements;
-  attn_out_ = rel16_ + rel16_elements;
-  wo_out_ = rel_;  // rel_ is dead once attention finishes
+  if (inline_rel_) {
+    rel_ = nullptr;
+    proj_ = phase;
+    q_ = proj_ + projection_elements;
+    rel16_ = q_ + q_elements;
+    attn_out_ = rel16_ + rel16_elements;
+    wo_out_ = proj_;  // proj_ is dead once attention finishes (projection_elements >= C * H)
+  } else {
+    rel_ = phase;
+    proj_ = rel_ + rel_elements;
+    q_ = proj_ + projection_elements;
+    rel16_ = q_ + q_elements;
+    attn_out_ = rel16_ + rel16_elements;
+    wo_out_ = rel_;  // rel_ is dead once attention finishes
+  }
 
   act_ = phase;
   down_ = act_ + expert_activations;
   moe_sum_ = down_ + expert_outputs;
 
-  g16_ = bf16(3 * C * GATE_RANK);
+  g16_ = loop_tc_ ? nullptr : bf16(3 * C * GATE_RANK);
   router_logits_ = f32(C * EXPERTS), wts_ = f32(C * TOP_K);
   idx_ = i32(C * TOP_K);
   counts_ = i32(EXPERTS), tiles_n_ = i32(1), pair_token_ = i32(C * TOP_K), pair_dst_ = i32(C * TOP_K);
@@ -391,8 +465,24 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       const int i = l - LOOP_START;
       const float* src_base = i == 0 ? part_ : E_[p - 1];
       const float* src_write = i == 0 ? y2_ : nullptr;
-      mix({B2_[p - 1]}, src_base, src_write, r_prev, w_prev, i == 0 ? E_[p - 1] : nullptr,
-          f32p(w.message_queries) + std::size_t(i) * 4 * H, 4, nullptr, nullptr, msgs_);
+      if (loop_tc_) {
+        pk::MsgMixParams mp;
+        mp.s0 = B2_[p - 1];
+        mp.base = src_base;
+        mp.write = src_write;
+        mp.abl_r = src_write ? r_prev : nullptr;
+        mp.abl_d = src_write && abl_.detect ? r_prev + std::size_t(NUM_VISITS) * H : nullptr;
+        mp.abl_w = src_write ? w_prev : nullptr;
+        mp.partial_out = i == 0 ? E_[p - 1] : nullptr;
+        mp.queries = f32p(w.message_queries) + std::size_t(i) * 4 * H;
+        mp.coef_out = msg_coef_;
+        mp.inv_out = msg_inv_;
+        mp.T = T;
+        pk::msg_mix_coef(mp, s);
+      } else {
+        mix({B2_[p - 1]}, src_base, src_write, r_prev, w_prev, i == 0 ? E_[p - 1] : nullptr,
+            f32p(w.message_queries) + std::size_t(i) * 4 * H, 4, nullptr, nullptr, msgs_);
+      }
       if (i == 0) write = nullptr;
     }
     // ---- attention read(s)
@@ -401,10 +491,28 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     float* partial_out = hid != base ? hid : nullptr;
     if (msgs) {
       mix(blocks, base, write, r_prev, w_prev, partial_out, queries, nq, nullptr, nullptr, mixf_);
-      pk::GateRows rows;
-      for (int g = 0; g < 3; ++g) rows.h[g] = mixf_ + (layer.full ? g : 0) * slab, rows.msg[g] = msgs_ + g * slab;
-      gates(rows, 3, layer.qkv_gate_down, layer.qkv_gate_forget16, layer.qkv_gate_gain16, f32p(layer.attn_norm3),
-            xin_);
+      if (loop_tc_) {
+        pk::GateTcParams gp;
+        for (int g = 0; g < 3; ++g) gp.h[g] = mixf_ + (layer.full ? g : 0) * slab;
+        gp.s0 = B2_[p - 1];
+        gp.s1 = E_[p - 1];
+        gp.msg_coef = msg_coef_;
+        gp.msg_inv = msg_inv_;
+        gp.msg_slot_base = 0;
+        gp.down = bf16p(layer.qkv_gate_down);
+        gp.forget16 = bf16p(layer.qkv_gate_forget16);
+        gp.gain16 = bf16p(layer.qkv_gate_gain16);
+        gp.norm_w = f32p(layer.attn_norm3);
+        gp.out = xin_;
+        gp.G = 3;
+        gp.T = T;
+        pk::gate_tc(gp, s);
+      } else {
+        pk::GateRows rows;
+        for (int g = 0; g < 3; ++g) rows.h[g] = mixf_ + (layer.full ? g : 0) * slab, rows.msg[g] = msgs_ + g * slab;
+        gates(rows, 3, layer.qkv_gate_down, layer.qkv_gate_forget16, layer.qkv_gate_gain16, f32p(layer.attn_norm3),
+              xin_);
+      }
     } else {
       mix(blocks, base, write, r_prev, w_prev, partial_out, l > 0 ? queries : nullptr, l > 0 ? nq : 1,
           f32p(layer.attn_norm_mix), xin_, nullptr);
@@ -514,7 +622,13 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     }
     pk::conv_state_update(st.conv_k_at(v), proj_ + SEG_BEGIN[SEG_K], R, T, KV_DIM, s);
     pk::conv_state_update(st.conv_v_at(v), proj_ + SEG_BEGIN[SEG_V], R, T, KV_DIM, s);
-    pk::rel_logits(rel16_, f32p(layer.rel_proj), T, rel_, s);
+    if (inline_rel_) {
+      at.rel = nullptr;
+      at.rel16 = rel16_;
+      at.rel_proj_t = rel_proj_t_ + std::size_t(l) * REL_EXTENT * D_REL;
+    } else {
+      pk::rel_logits(rel16_, f32p(layer.rel_proj), T, rel_, s);
+    }
     pk::attention(at, s);
 
     // ---- output projection + post-attention conv
@@ -539,10 +653,28 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     if (msgs) {
       mix(mlp_blocks, mbase, y_, attn_dirs + std::size_t(v) * H, attn_w + 4 * std::size_t(v), part_, f32p(layer.mlp_query), 1, nullptr,
           nullptr, mixm_);
-      pk::GateRows rows;
-      rows.h[0] = mixm_, rows.msg[0] = msgs_ + 3 * slab;
-      gates(rows, 1, layer.mlp1_gate_down, layer.mlp1_gate_forget16, layer.mlp1_gate_gain16, f32p(layer.mlp_norm1),
-            xm_);
+      if (loop_tc_) {
+        pk::GateTcParams gp;
+        gp.h[0] = mixm_;
+        gp.s0 = B2_[p - 1];
+        gp.s1 = E_[p - 1];
+        gp.msg_coef = msg_coef_;
+        gp.msg_inv = msg_inv_;
+        gp.msg_slot_base = 3;
+        gp.down = bf16p(layer.mlp1_gate_down);
+        gp.forget16 = bf16p(layer.mlp1_gate_forget16);
+        gp.gain16 = bf16p(layer.mlp1_gate_gain16);
+        gp.norm_w = f32p(layer.mlp_norm1);
+        gp.out = xm_;
+        gp.G = 1;
+        gp.T = T;
+        pk::gate_tc(gp, s);
+      } else {
+        pk::GateRows rows;
+        rows.h[0] = mixm_, rows.msg[0] = msgs_ + 3 * slab;
+        gates(rows, 1, layer.mlp1_gate_down, layer.mlp1_gate_forget16, layer.mlp1_gate_gain16, f32p(layer.mlp_norm1),
+              xm_);
+      }
     } else {
       mix(mlp_blocks, mbase, y_, attn_dirs + std::size_t(v) * H, attn_w + 4 * std::size_t(v), part_, f32p(layer.mlp_query), 1,
           f32p(layer.mlp_norm1), xm_, nullptr);

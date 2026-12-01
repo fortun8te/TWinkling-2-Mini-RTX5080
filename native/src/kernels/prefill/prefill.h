@@ -98,6 +98,8 @@ void attn_prep(const AttnPrepParams& p, cudaStream_t stream);
 // rel_logits[t, h, d] = bf16(sum_j rel[t, h, j] * bf16(rel_proj[j, d])), rel bf16 [T, 24, 16], rel_proj fp32
 // [16, 1024], out bf16 [T, 24, 1024].
 void rel_logits(const __nv_bfloat16* rel, const float* rel_proj, int T, __nv_bfloat16* out, cudaStream_t stream);
+// Transpose + BF16-round rel_proj fp32 [16, 1024] -> rel_proj_t bf16 [1024, 16] (once per layer for inline bias).
+void transpose_rel_proj(const float* rel_proj, __nv_bfloat16* rel_proj_t, cudaStream_t stream);
 
 struct AttnParams {
   const __nv_bfloat16* q = nullptr;  // [T, 24, 128]
@@ -111,8 +113,10 @@ struct AttnParams {
   int L = 0;
   int T = 0, pos0 = 0;
   int window = 0;                    // 0: causal; else keys with 0 <= qpos - kpos < window
-  const __nv_bfloat16* rel = nullptr;  // rel_logits [T, 24, 1024]
-  const __nv_bfloat16* proj = nullptr; // [T, ld]: gate (sigmoid input) and sink logits in SEG order
+  const __nv_bfloat16* rel = nullptr;         // materialized rel_logits [T, 24, 1024] (legacy / unit tests)
+  const __nv_bfloat16* rel16 = nullptr;       // [T, 24, 16] for inline relative bias (Mia 0034)
+  const __nv_bfloat16* rel_proj_t = nullptr;  // [1024, 16] BF16 transposed rel_proj (with rel16)
+  const __nv_bfloat16* proj = nullptr;        // [T, ld]: gate (sigmoid input) and sink logits in SEG order
   int ld = 0;
   __nv_bfloat16* out = nullptr;        // [T, 3072] = bf16(bf16(attention * sigmoid(lse - sink)) * sigmoid(gate))
 };
@@ -148,6 +152,44 @@ void gate_down_fused(const GateRows& rows, int G, int T, const __nv_bfloat16* do
 // products of the BF16 down projection).
 void gate_apply(const float* h, const float* msg, const float* f, const float* g, const float* norm_w, int T,
                 __nv_bfloat16* out, cudaStream_t stream);
+
+// Loop message mix without materializing the 4 FP32 [T, H] message planes (Mia 0035): computes
+// partial_out = base + ablate(write) (when partial_out != nullptr), then for 4 message queries over the two
+// sources (s0 = block0, s1 = base + ablate(write)), outputs scaled mix coefficients coef[q, t] = {c0, c1}
+// (so msg[q, t, c] = c0 * s0[t, c] + c1 * s1[t, c]) and msg_inv[q, t] = 1/rms(msg[q, t]).
+struct MsgMixParams {
+  const float* s0 = nullptr;       // B2_[p - 1] fp32 [T, H]
+  const float* base = nullptr;     // part_ (i==0) or E_[p - 1] (i>0), fp32 [T, H]
+  const float* write = nullptr;    // y2_ (i==0) or nullptr (i>0), fp32 [T, H]
+  const float* abl_r = nullptr;    // optional ablation direction [H]
+  const float* abl_d = nullptr;    // optional ablation detector [H]
+  const float* abl_w = nullptr;    // optional ablation params [4]
+  float* partial_out = nullptr;    // E_[p - 1] (i==0) or nullptr (i>0)
+  const float* queries = nullptr;  // message_queries[i] fp32 [4, H]
+  float2* coef_out = nullptr;      // [4, T] scaled mix weights {p0 * rinv0, p1 * rinv1}
+  float* inv_out = nullptr;        // [4, T] 1/rms(msg[q, t])
+  int T = 0;
+};
+void msg_mix_coef(const MsgMixParams& p, cudaStream_t stream);
+
+// Fused rank-64 tensor-core loop gate with reconstructed messages (Mia 0037 + 0048): replaces gate_inputs /
+// gate_down_fused + forget/gain GEMMs + gate_apply in a single CTA per (gate, 16 rows) with uncapped registers.
+struct GateTcParams {
+  const float* h[3] = {};                 // per-gate state fp32 [T, H]
+  const float* s0 = nullptr;              // B2_[p - 1] fp32 [T, H]
+  const float* s1 = nullptr;              // E_[p - 1] fp32 [T, H]
+  const float2* msg_coef = nullptr;       // [4, T] from msg_mix_coef
+  const float* msg_inv = nullptr;         // [4, T] from msg_mix_coef
+  int msg_slot_base = 0;                  // 0 for attn Q/K/V (G=3), 3 for MLP (G=1)
+  const __nv_bfloat16* down = nullptr;    // [G, 64, 2*H]
+  const __nv_bfloat16* forget16 = nullptr;// [G, H, 64]
+  const __nv_bfloat16* gain16 = nullptr;  // [G, H, 64]
+  const float* norm_w = nullptr;          // [G, H] fp32
+  __nv_bfloat16* out = nullptr;           // [G, T, H]
+  int G = 0;
+  int T = 0;
+};
+void gate_tc(const GateTcParams& p, cudaStream_t stream);
 
 // ------------------------------------------------------------------------------------------------- MoE
 

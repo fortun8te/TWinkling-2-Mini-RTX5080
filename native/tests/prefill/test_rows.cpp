@@ -385,6 +385,148 @@ bool test_image_rows(Rng& rng) {
   return ok;
 }
 
+bool test_transpose_rel_proj(Rng& rng) {
+  const auto proj = rand_f32(rng, 16 * 1024, 0.5);
+  DeviceArray<float> d_proj(proj);
+  DeviceArray<uint16_t> d_t(1024 * 16);
+  pk::transpose_rel_proj(d_proj.get(), reinterpret_cast<__nv_bfloat16*>(d_t.get()), nullptr);
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+  const auto gt = d_t.download();
+  std::vector<float> got(gt.size());
+  std::vector<double> ref(gt.size());
+  for (int d = 0; d < 1024; ++d)
+    for (int j = 0; j < 16; ++j) {
+      got[size_t(d) * 16 + j] = bf16_val(gt[size_t(d) * 16 + j]);
+      ref[size_t(d) * 16 + j] = rbf(proj[size_t(j) * 1024 + d]);
+    }
+  return check_close("transpose_rel_proj", got, ref, 0, 0);
+}
+
+bool test_msg_mix_and_gate_tc(Rng& rng, int G, int T, int slot_base, bool with_write) {
+  const auto s0 = rand_f32(rng, size_t(T) * H, 1.5);
+  const auto base = rand_f32(rng, size_t(T) * H, 1.5);
+  const auto write = rand_f32(rng, size_t(T) * H, 0.5);
+  const auto queries = rand_f32(rng, 4 * H, 0.4);
+  std::vector<std::vector<float>> h(G);
+  std::vector<DeviceArray<float>> dh;
+  for (int g = 0; g < G; ++g) {
+    h[g] = rand_f32(rng, size_t(T) * H, 2.0);
+    dh.emplace_back(h[g]);
+  }
+  const int rank = 64;
+  const auto down = rand_bf16(rng, size_t(G) * rank * 2 * H, 0.05);
+  const auto forget16 = rand_bf16(rng, size_t(G) * H * rank, 0.08);
+  const auto gain16 = rand_bf16(rng, size_t(G) * H * rank, 0.08);
+  const auto nw = rand_f32(rng, size_t(G) * H, 0.2, 1.0);
+
+  DeviceArray<float> d_s0(s0), d_base(base), d_write(write), d_queries(queries), d_partial(size_t(T) * H),
+      d_inv(4 * size_t(T)), d_nw(nw);
+  DeviceArray<float2> d_coef(4 * size_t(T));
+  DeviceArray<uint16_t> d_down(down), d_f16(forget16), d_g16(gain16), d_out(size_t(G) * T * H);
+
+  pk::MsgMixParams mp;
+  mp.s0 = d_s0.get();
+  mp.base = d_base.get();
+  mp.write = with_write ? d_write.get() : nullptr;
+  mp.partial_out = with_write ? d_partial.get() : nullptr;
+  mp.queries = d_queries.get();
+  mp.coef_out = d_coef.get();
+  mp.inv_out = d_inv.get();
+  mp.T = T;
+  pk::msg_mix_coef(mp, nullptr);
+
+  pk::GateTcParams gp;
+  for (int g = 0; g < G; ++g) gp.h[g] = dh[g].get();
+  gp.s0 = d_s0.get();
+  gp.s1 = with_write ? d_partial.get() : d_base.get();
+  gp.msg_coef = d_coef.get();
+  gp.msg_inv = d_inv.get();
+  gp.msg_slot_base = slot_base;
+  gp.down = reinterpret_cast<const __nv_bfloat16*>(d_down.get());
+  gp.forget16 = reinterpret_cast<const __nv_bfloat16*>(d_f16.get());
+  gp.gain16 = reinterpret_cast<const __nv_bfloat16*>(d_g16.get());
+  gp.norm_w = d_nw.get();
+  gp.out = reinterpret_cast<__nv_bfloat16*>(d_out.get());
+  gp.G = G;
+  gp.T = T;
+  pk::gate_tc(gp, nullptr);
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+
+  // FP64 reference of msg_mix + gate_inputs + down/forget/gain + gate_apply.
+  std::vector<double> s1(size_t(T) * H);
+  for (size_t i = 0; i < s1.size(); ++i) s1[i] = double(base[i]) + (with_write ? double(write[i]) : 0.0);
+  std::vector<double> msg(4 * size_t(T) * H);
+  for (int t = 0; t < T; ++t) {
+    double ss0 = 0, ss1 = 0;
+    for (int c = 0; c < H; ++c) {
+      ss0 += double(s0[size_t(t) * H + c]) * s0[size_t(t) * H + c];
+      ss1 += s1[size_t(t) * H + c] * s1[size_t(t) * H + c];
+    }
+    const double r0 = 1.0 / std::sqrt(ss0 / H + 1e-6), r1 = 1.0 / std::sqrt(ss1 / H + 1e-6);
+    for (int q = 0; q < 4; ++q) {
+      double d0 = 0, d1 = 0;
+      for (int c = 0; c < H; ++c) {
+        d0 += double(queries[size_t(q) * H + c]) * s0[size_t(t) * H + c];
+        d1 += double(queries[size_t(q) * H + c]) * s1[size_t(t) * H + c];
+      }
+      const double lg0 = d0 * r0 / 48.0, lg1 = d1 * r1 / 48.0;
+      const double mx = std::max(lg0, lg1);
+      const double e0 = std::exp(lg0 - mx), e1 = std::exp(lg1 - mx);
+      const double c0 = (e0 / (e0 + e1)) * r0, c1 = (e1 / (e0 + e1)) * r1;
+      for (int c = 0; c < H; ++c)
+        msg[(size_t(q) * T + t) * H + c] = c0 * s0[size_t(t) * H + c] + c1 * s1[size_t(t) * H + c];
+    }
+  }
+
+  const auto go = d_out.download();
+  std::vector<float> got;
+  std::vector<double> ref;
+  got.reserve(go.size());
+  ref.reserve(go.size());
+  for (int g = 0; g < G; ++g) {
+    const int q = slot_base + g;
+    for (int t = 0; t < T; ++t) {
+      double sh = 0, sm = 0;
+      for (int c = 0; c < H; ++c) {
+        const double hv = h[g][size_t(t) * H + c], mv = msg[(size_t(q) * T + t) * H + c];
+        sh += hv * hv, sm += mv * mv;
+      }
+      const double rh = 1.0 / std::sqrt(sh / H + 1e-6), rm = 1.0 / std::sqrt(sm / H + 1e-6);
+      double dn[64];
+      for (int r = 0; r < rank; ++r) {
+        const uint16_t* wr = &down[(size_t(g) * rank + r) * 2 * H];
+        double acc = 0;
+        for (int c = 0; c < H; ++c) {
+          acc += double(rbf(h[g][size_t(t) * H + c] * rh)) * bf16_val(wr[c]);
+          acc += double(rbf(msg[(size_t(q) * T + t) * H + c] * rm)) * bf16_val(wr[H + c]);
+        }
+        dn[r] = rbf(acc);
+      }
+      std::vector<double> y(H);
+      double sy = 0;
+      for (int c = 0; c < H; ++c) {
+        double fv = 0, gv = 0;
+        const uint16_t* wf = &forget16[(size_t(g) * H + c) * rank];
+        const uint16_t* wg = &gain16[(size_t(g) * H + c) * rank];
+        for (int r = 0; r < rank; ++r) {
+          fv += dn[r] * bf16_val(wf[r]);
+          gv += dn[r] * bf16_val(wg[r]);
+        }
+        y[c] = (1.0 - std::tanh(fv)) * h[g][size_t(t) * H + c] + std::tanh(gv) * msg[(size_t(q) * T + t) * H + c];
+        sy += y[c] * y[c];
+      }
+      const double ry = 1.0 / std::sqrt(sy / H + 1e-6);
+      for (int c = 0; c < H; ++c) {
+        ref.push_back(y[c] * ry * nw[size_t(g) * H + c]);
+        got.push_back(bf16_val(go[(size_t(g) * T + t) * H + c]));
+      }
+    }
+  }
+  char name[64];
+  std::snprintf(name, sizeof name, "msg_mix+gate_tc G=%d T=%d%s", G, T, with_write ? " write" : "");
+  return check_close(name, got, ref, 1.2e-2, 1e-3);
+}
+
 }  // namespace
 
 int main() {
@@ -409,6 +551,9 @@ int main() {
   ok &= test_gemm(rng);
   ok &= test_taps(rng);
   ok &= test_image_rows(rng);
+  ok &= test_transpose_rel_proj(rng);
+  ok &= test_msg_mix_and_gate_tc(rng, 3, 5, 0, true);
+  ok &= test_msg_mix_and_gate_tc(rng, 1, 19, 3, false);
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;
 }

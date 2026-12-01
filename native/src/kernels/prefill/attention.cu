@@ -41,6 +41,41 @@ constexpr float kLog2e = 1.4426950408889634f;
 constexpr float kLn2 = 0.6931471805599453f;
 constexpr float kPScale = 32768.f, kPUnscale = 1.f / 32768.f;
 
+// Inline relative bias helpers (Mia 0034): bit-identical to rel_logits_kernel without materializing the 96 MiB table.
+__device__ __forceinline__ void load_rel_taps(float (&rt)[kRel], const uint16_t* __restrict__ rel16_row) {
+  const uint4* p = reinterpret_cast<const uint4*>(rel16_row);
+  const uint4 a = __ldg(p);
+  const uint4 b = __ldg(p + 1);
+  const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    rt[2 * i] = bf_lo(w[i]);
+    rt[2 * i + 1] = bf_hi(w[i]);
+  }
+}
+
+__device__ __forceinline__ void rel_bias4(const float (&rt)[kRel], const uint16_t* __restrict__ pt, const int (&d)[4],
+                                          float (&b)[4]) {
+  uint32_t w[4][8];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const uint4* p = reinterpret_cast<const uint4*>(pt + min(max(d[k], 0), kRelExtent - 1) * kRel);
+    const uint4 x = __ldg(p), y = __ldg(p + 1);
+    w[k][0] = x.x; w[k][1] = x.y; w[k][2] = x.z; w[k][3] = x.w;
+    w[k][4] = y.x; w[k][5] = y.y; w[k][6] = y.z; w[k][7] = y.w;
+  }
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) acc[k] = fmaf(rt[2 * i], bf_lo(w[k][i]), acc[k]);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) acc[k] = fmaf(rt[2 * i + 1], bf_hi(w[k][i]), acc[k]);
+  }
+#pragma unroll
+  for (int k = 0; k < 4; ++k) b[k] = round_bf16(acc[k]);
+}
+
 struct Smem {
   uint16_t k[2][BK * D];  // BF16 keys, swizzled [64][16 chunks]
   uint16_t v[2][BK * D];  // FP16 values
@@ -188,7 +223,7 @@ __device__ __forceinline__ void store_tile(Smem& s, int buf, const KvRegs<FP8>& 
   }
 }
 
-template <bool FP8, bool EXPLICIT, bool V4 = false, bool K4 = false>
+template <bool FP8, bool EXPLICIT, bool V4 = false, bool K4 = false, bool INLINE_REL = false>
 __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   extern __shared__ __align__(128) unsigned char smem_raw[];
   Smem& s = *reinterpret_cast<Smem*>(smem_raw);
@@ -217,7 +252,11 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
     const int R = min(R0 + warp * 16 + (lane >> 2) + r * 8, rows - 1);
     const int t = R / GQA, h = g * GQA + R % GQA;
     qpos[r] = p.pos0 + t;
-    relp[r] = reinterpret_cast<const uint16_t*>(p.rel) + (size_t(t) * kHeads + h) * kRelExtent;
+    if constexpr (INLINE_REL) {
+      relp[r] = reinterpret_cast<const uint16_t*>(p.rel16) + (size_t(t) * kHeads + h) * kRel;
+    } else {
+      relp[r] = reinterpret_cast<const uint16_t*>(p.rel) + (size_t(t) * kHeads + h) * kRelExtent;
+    }
   }
   const int qmin = p.pos0 + R0 / GQA;
   const int qmax = p.pos0 + min(R0 + BR - 1, rows - 1) / GQA;
@@ -314,23 +353,79 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
 
     // ---- scores (log2 units), bias, mask
     float rmax[2] = {m[0], m[1]};
+    if constexpr (INLINE_REL) {
+      if (need_bias) {
+        const uint16_t* pt = reinterpret_cast<const uint16_t*>(p.rel_proj_t);
 #pragma unroll
-    for (int nt = 0; nt < BK / 8; ++nt) {
+        for (int r = 0; r < 2; ++r) {
+          float rt[kRel];
+          load_rel_taps(rt, relp[r]);
 #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const int r = e >> 1, jl = nt * 8 + (lane & 3) * 2 + (e & 1);
-        float x = sc[nt][e] * kScale;
-        if (need_mask || need_bias) {
-          const int kp = EXPLICIT ? s.kpos[buf][jl] : kt * BK + jl;
-          const int d = qpos[r] - kp;
-          const bool ok = kp >= 0 && d >= 0 && (p.window == 0 || d < p.window) && (EXPLICIT || kp < p.L);
-          if (need_bias && ok && d < kRelExtent) x += bf2f(__ldg(relp[r] + d));
-          x = ok ? x * kLog2e : -INFINITY;
-        } else {
-          x *= kLog2e;
+          for (int q = 0; q < BK / 16; ++q) {
+            const int nt0 = 2 * q, nt1 = 2 * q + 1;
+            const int jl[4] = {nt0 * 8 + (lane & 3) * 2, nt0 * 8 + (lane & 3) * 2 + 1,
+                               nt1 * 8 + (lane & 3) * 2, nt1 * 8 + (lane & 3) * 2 + 1};
+            int d[4];
+            bool ok[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              const int kp = EXPLICIT ? s.kpos[buf][jl[k]] : kt * BK + jl[k];
+              d[k] = qpos[r] - kp;
+              ok[k] = kp >= 0 && d[k] >= 0 && (p.window == 0 || d[k] < p.window) && (EXPLICIT || kp < p.L);
+            }
+            float b[4];
+            rel_bias4(rt, pt, d, b);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              const int nt = (k < 2) ? nt0 : nt1;
+              const int e = 2 * r + (k & 1);
+              float x = sc[nt][e] * kScale;
+              if (ok[k] && d[k] < kRelExtent) x += b[k];
+              x = ok[k] ? x * kLog2e : -INFINITY;
+              sc[nt][e] = x;
+              rmax[r] = fmaxf(rmax[r], x);
+            }
+          }
         }
-        sc[nt][e] = x;
-        rmax[r] = fmaxf(rmax[r], x);
+      } else {
+#pragma unroll
+        for (int nt = 0; nt < BK / 8; ++nt) {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const int r = e >> 1, jl = nt * 8 + (lane & 3) * 2 + (e & 1);
+            float x = sc[nt][e] * kScale;
+            if (need_mask) {
+              const int kp = EXPLICIT ? s.kpos[buf][jl] : kt * BK + jl;
+              const int d = qpos[r] - kp;
+              const bool ok = kp >= 0 && d >= 0 && (p.window == 0 || d < p.window) && (EXPLICIT || kp < p.L);
+              x = ok ? x * kLog2e : -INFINITY;
+            } else {
+              x *= kLog2e;
+            }
+            sc[nt][e] = x;
+            rmax[r] = fmaxf(rmax[r], x);
+          }
+        }
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < BK / 8; ++nt) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int r = e >> 1, jl = nt * 8 + (lane & 3) * 2 + (e & 1);
+          float x = sc[nt][e] * kScale;
+          if (need_mask || need_bias) {
+            const int kp = EXPLICIT ? s.kpos[buf][jl] : kt * BK + jl;
+            const int d = qpos[r] - kp;
+            const bool ok = kp >= 0 && d >= 0 && (p.window == 0 || d < p.window) && (EXPLICIT || kp < p.L);
+            if (need_bias && ok && d < kRelExtent) x += bf2f(__ldg(relp[r] + d));
+            x = ok ? x * kLog2e : -INFINITY;
+          } else {
+            x *= kLog2e;
+          }
+          sc[nt][e] = x;
+          rmax[r] = fmaxf(rmax[r], x);
+        }
       }
     }
     float mref[2];
@@ -413,13 +508,13 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   }
 }
 
-template <bool FP8, bool EXPLICIT, bool V4 = false, bool K4 = false>
+template <bool FP8, bool EXPLICIT, bool V4 = false, bool K4 = false, bool INLINE_REL = false>
 void launch(const AttnParams& p, cudaStream_t stream) {
-  static const cudaError_t attr =
-      cudaFuncSetAttribute(attn_kernel<FP8, EXPLICIT, V4, K4>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem)));
+  static const cudaError_t attr = cudaFuncSetAttribute(attn_kernel<FP8, EXPLICIT, V4, K4, INLINE_REL>,
+                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem)));
   if (attr != cudaSuccess) throw std::runtime_error("prefill attention: shared memory attribute failed");
   const dim3 grid((GQA * p.T + BR - 1) / BR, kKvHeads);
-  attn_kernel<FP8, EXPLICIT, V4, K4><<<grid, NT, sizeof(Smem), stream>>>(p);
+  attn_kernel<FP8, EXPLICIT, V4, K4, INLINE_REL><<<grid, NT, sizeof(Smem), stream>>>(p);
 }
 
 // -----------------------------------------------------------------------------
@@ -498,7 +593,7 @@ __device__ __forceinline__ void store_tile8(Smem8& s, int buf, const KvRegs<true
   }
 }
 
-template <bool V4, bool K4>
+template <bool V4, bool K4, bool INLINE_REL = false>
 __global__ void __launch_bounds__(NT, 1) attn_fp8_mma_kernel(const AttnParams p) {
   extern __shared__ __align__(128) unsigned char smem_raw[];
   Smem8& s = *reinterpret_cast<Smem8*>(smem_raw);
@@ -519,7 +614,11 @@ __global__ void __launch_bounds__(NT, 1) attn_fp8_mma_kernel(const AttnParams p)
       const int R = min(R0 + warp * 16 + (lane >> 2) + r * 8, rows - 1);
       const int t = R / GQA, h = g * GQA + R % GQA;
       qpos[r] = p.pos0 + t;
-      relp[r] = reinterpret_cast<const uint16_t*>(p.rel) + (size_t(t) * kHeads + h) * kRelExtent;
+      if constexpr (INLINE_REL) {
+        relp[r] = reinterpret_cast<const uint16_t*>(p.rel16) + (size_t(t) * kHeads + h) * kRel;
+      } else {
+        relp[r] = reinterpret_cast<const uint16_t*>(p.rel) + (size_t(t) * kHeads + h) * kRelExtent;
+      }
       const uint16_t* qrow = reinterpret_cast<const uint16_t*>(p.q) + (size_t(t) * kHeads + h) * D + (lane & 3) * 4;
 #pragma unroll
       for (int st = 0; st < D / 32; ++st) {
@@ -566,7 +665,6 @@ __global__ void __launch_bounds__(NT, 1) attn_fp8_mma_kernel(const AttnParams p)
     const int buf = i & 1;
     if (i + 1 < ntiles) load_tile<true, false, V4, K4>(p, g, (i + 1) * BK, regs);
 
-    const int kmin = i * BK;
     const int kmax = min(i * BK + BK - 1, p.L - 1);
     const bool allv = i * BK + BK <= p.L;
     const int dmin = qmin - kmax;
@@ -623,23 +721,79 @@ __global__ void __launch_bounds__(NT, 1) attn_fp8_mma_kernel(const AttnParams p)
 
     // ---- scores (log2 units), bias, mask, online softmax
     float rmax[2] = {m[0], m[1]};
+    if constexpr (INLINE_REL) {
+      if (need_bias) {
+        const uint16_t* pt = reinterpret_cast<const uint16_t*>(p.rel_proj_t);
 #pragma unroll
-    for (int nt = 0; nt < BK / 8; ++nt) {
+        for (int r = 0; r < 2; ++r) {
+          float rt[kRel];
+          load_rel_taps(rt, relp[r]);
 #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const int r = e >> 1, jl = nt * 8 + (lane & 3) * 2 + (e & 1);
-        float x = sc[nt][e] * kScale;
-        if (need_mask || need_bias) {
-          const int kp = i * BK + jl;
-          const int d = qpos[r] - kp;
-          const bool ok = d >= 0 && kp < p.L;
-          if (need_bias && ok && d < kRelExtent) x += bf2f(__ldg(relp[r] + d));
-          x = ok ? x * kLog2e : -INFINITY;
-        } else {
-          x *= kLog2e;
+          for (int q = 0; q < BK / 16; ++q) {
+            const int nt0 = 2 * q, nt1 = 2 * q + 1;
+            const int jl[4] = {nt0 * 8 + (lane & 3) * 2, nt0 * 8 + (lane & 3) * 2 + 1,
+                               nt1 * 8 + (lane & 3) * 2, nt1 * 8 + (lane & 3) * 2 + 1};
+            int d[4];
+            bool ok[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              const int kp = i * BK + jl[k];
+              d[k] = qpos[r] - kp;
+              ok[k] = d[k] >= 0 && kp < p.L;
+            }
+            float b[4];
+            rel_bias4(rt, pt, d, b);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              const int nt = (k < 2) ? nt0 : nt1;
+              const int e = 2 * r + (k & 1);
+              float x = sc[nt][e] * kScale;
+              if (ok[k] && d[k] < kRelExtent) x += b[k];
+              x = ok[k] ? x * kLog2e : -INFINITY;
+              sc[nt][e] = x;
+              rmax[r] = fmaxf(rmax[r], x);
+            }
+          }
         }
-        sc[nt][e] = x;
-        rmax[r] = fmaxf(rmax[r], x);
+      } else {
+#pragma unroll
+        for (int nt = 0; nt < BK / 8; ++nt) {
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const int r = e >> 1, jl = nt * 8 + (lane & 3) * 2 + (e & 1);
+            float x = sc[nt][e] * kScale;
+            if (need_mask) {
+              const int kp = i * BK + jl;
+              const int d = qpos[r] - kp;
+              const bool ok = d >= 0 && kp < p.L;
+              x = ok ? x * kLog2e : -INFINITY;
+            } else {
+              x *= kLog2e;
+            }
+            sc[nt][e] = x;
+            rmax[r] = fmaxf(rmax[r], x);
+          }
+        }
+      }
+    } else {
+#pragma unroll
+      for (int nt = 0; nt < BK / 8; ++nt) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int r = e >> 1, jl = nt * 8 + (lane & 3) * 2 + (e & 1);
+          float x = sc[nt][e] * kScale;
+          if (need_mask || need_bias) {
+            const int kp = i * BK + jl;
+            const int d = qpos[r] - kp;
+            const bool ok = d >= 0 && kp < p.L;
+            if (need_bias && ok && d < kRelExtent) x += bf2f(__ldg(relp[r] + d));
+            x = ok ? x * kLog2e : -INFINITY;
+          } else {
+            x *= kLog2e;
+          }
+          sc[nt][e] = x;
+          rmax[r] = fmaxf(rmax[r], x);
+        }
       }
     }
     float mref[2];
@@ -721,13 +875,13 @@ __global__ void __launch_bounds__(NT, 1) attn_fp8_mma_kernel(const AttnParams p)
   }
 }
 
-template <bool V4, bool K4>
+template <bool V4, bool K4, bool INLINE_REL = false>
 void launch8(const AttnParams& p, cudaStream_t stream) {
-  static const cudaError_t attr =
-      cudaFuncSetAttribute(attn_fp8_mma_kernel<V4, K4>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem8)));
+  static const cudaError_t attr = cudaFuncSetAttribute(attn_fp8_mma_kernel<V4, K4, INLINE_REL>,
+                                                       cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem8)));
   if (attr != cudaSuccess) throw std::runtime_error("prefill attention fp8_mma: shared memory attribute failed");
   const dim3 grid((GQA * p.T + BR - 1) / BR, kKvHeads);
-  attn_fp8_mma_kernel<V4, K4><<<grid, NT, sizeof(Smem8), stream>>>(p);
+  attn_fp8_mma_kernel<V4, K4, INLINE_REL><<<grid, NT, sizeof(Smem8), stream>>>(p);
 }
 
 bool fp8_mma_enabled() {
@@ -793,30 +947,35 @@ __global__ void bounds_kernel(const int* __restrict__ kpos, int L, int4* __restr
 }  // namespace
 
 void attention(const AttnParams& p, cudaStream_t stream) {
-  if (p.T <= 0 || p.L <= 0 || !p.q || !p.k || !p.v || !p.rel || !p.proj || !p.out)
+  const bool inline_rel = p.rel16 != nullptr && p.rel_proj_t != nullptr;
+  if (p.T <= 0 || p.L <= 0 || !p.q || !p.k || !p.v || (!p.rel && !inline_rel) || !p.proj || !p.out)
     throw std::invalid_argument("prefill attention: missing argument");
   const bool expl = p.kpos != nullptr;
   if (expl && (!p.bounds || (p.L + BK - 1) / BK > kAttnMaxTiles))
     throw std::invalid_argument("prefill attention: explicit key tiles exceed the bounded layout or lack bounds");
   const bool use_fp8_mma = !expl && p.window == 0 && p.kv_fp8 && p.L >= 4096 && fp8_mma::fp8_mma_enabled();
-  if (p.kv_k4) {
-    if (!p.kv_v4 || !p.kv_fp8 || expl || p.window != 0)
-      throw std::invalid_argument("prefill attention: INT4 keys require K4/V4 on a full visit");
-    if (use_fp8_mma) fp8_mma::launch8<true, true>(p, stream);
-    else launch<true, false, true, true>(p, stream);
-  } else if (p.kv_v4) {
-    if (!p.kv_fp8 || expl || p.window != 0)
-      throw std::invalid_argument("prefill attention: INT4 values require FP8 keys on a full visit");
-    if (use_fp8_mma) fp8_mma::launch8<true, false>(p, stream);
-    else launch<true, false, true, false>(p, stream);
-  } else if (p.kv_fp8) {
-    if (expl) launch<true, true>(p, stream);
-    else if (use_fp8_mma) fp8_mma::launch8<false, false>(p, stream);
-    else launch<true, false>(p, stream);
-  } else {
-    if (expl) launch<false, true>(p, stream);
-    else launch<false, false>(p, stream);
-  }
+  auto dispatch = [&]<bool IR>() {
+    if (p.kv_k4) {
+      if (!p.kv_v4 || !p.kv_fp8 || expl || p.window != 0)
+        throw std::invalid_argument("prefill attention: INT4 keys require K4/V4 on a full visit");
+      if (use_fp8_mma) fp8_mma::launch8<true, true, IR>(p, stream);
+      else launch<true, false, true, true, IR>(p, stream);
+    } else if (p.kv_v4) {
+      if (!p.kv_fp8 || expl || p.window != 0)
+        throw std::invalid_argument("prefill attention: INT4 values require FP8 keys on a full visit");
+      if (use_fp8_mma) fp8_mma::launch8<true, false, IR>(p, stream);
+      else launch<true, false, true, false, IR>(p, stream);
+    } else if (p.kv_fp8) {
+      if (expl) launch<true, true, false, false, IR>(p, stream);
+      else if (use_fp8_mma) fp8_mma::launch8<false, false, IR>(p, stream);
+      else launch<true, false, false, false, IR>(p, stream);
+    } else {
+      if (expl) launch<false, true, false, false, IR>(p, stream);
+      else launch<false, false, false, false, IR>(p, stream);
+    }
+  };
+  if (inline_rel) dispatch.template operator()<true>();
+  else dispatch.template operator()<false>();
 }
 
 void ring_gather(const void* k_ring, const void* v_ring, const int64_t* ring_pos, int pos0, int T, void* k_rows,

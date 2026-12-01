@@ -481,14 +481,34 @@ GraphExec Runtime::capture_switch(const std::function<void(cudaStream_t, cudaGra
   return result;
 }
 
-void Runtime::setup_prefill_lend(void* arena, std::size_t arena_bytes) {
+std::size_t Runtime::cold_expert_bytes() const {
+  std::size_t total = 0;
+  for (int l = 0; l < LAYERS; ++l) {
+    const Experts& ex = weights_.layers[l].experts;
+    if (ex.gguf() || weights_.experts_keep[l] <= weights_.experts_hot[l]) continue;
+    const int cold = weights_.experts_keep[l] - weights_.experts_hot[l];
+    const std::size_t b13 = ex.w13.bytes() / EXPERTS;
+    const std::size_t b13s = ex.w13_scale.bytes() / EXPERTS;
+    const std::size_t b2 = ex.w2.bytes() / EXPERTS;
+    const std::size_t b2s = ex.w2_scale.bytes() / EXPERTS;
+    total += carved(std::size_t(cold) * b13) + carved(std::size_t(cold) * b13s + 16) +
+             carved(std::size_t(cold) * b2) + carved(std::size_t(cold) * b2s + 16);
+  }
+  return total;
+}
+
+void Runtime::setup_prefill_lend(void* arena, std::size_t arena_bytes, void* extra, std::size_t extra_bytes) {
   static const bool enabled = [] {
     const char* e = std::getenv("INGINE_PREFILL_LEND");
     return !e || std::atoi(e) != 0;
   }();
   lend_copies_.clear();
+  lend_total_ = 0;
   lend_populated_ = false;
-  if (!enabled || !arena || arena_bytes < (8u << 20)) return;
+  if (!enabled) return;
+  if (!arena) arena_bytes = 0;
+  if (!extra) extra_bytes = 0;
+  if (arena_bytes + extra_bytes < (8u << 20)) return;
 
   std::array<int, LAYERS> lend_n{};
   std::array<std::size_t, LAYERS> b13{}, b13s{}, b2{}, b2s{}, per_ex{};
@@ -505,18 +525,48 @@ void Runtime::setup_prefill_lend(void* arena, std::size_t arena_bytes) {
   }
   if (!any_cold) return;
 
-  // Reserve 1 KiB per layer for 256-byte alignment + 16-byte scale padding.
-  const std::size_t overhead = std::size_t(LAYERS) * 1024;
-  if (arena_bytes <= overhead) return;
-  std::size_t avail = arena_bytes - overhead;
+  auto layer_bytes = [&](int l, int n) -> std::size_t {
+    if (n <= 0) return 0;
+    return carved(std::size_t(n) * b13[l]) + carved(std::size_t(n) * b13s[l] + 16) +
+           carved(std::size_t(n) * b2[l]) + carved(std::size_t(n) * b2s[l] + 16);
+  };
+
+  // First-fit-decreasing bin packing of active layers into permanent `extra` pool first, then ephemeral `arena`.
+  auto pack_pools = [&](const std::array<int, LAYERS>& counts, std::array<int, LAYERS>& pool_of) -> bool {
+    std::array<int, LAYERS> order{};
+    int nact = 0;
+    for (int l = 0; l < LAYERS; ++l) {
+      pool_of[l] = -1;
+      if (counts[l] > 0) order[nact++] = l;
+    }
+    std::sort(order.begin(), order.begin() + nact,
+              [&](int a, int b) { return layer_bytes(a, counts[a]) > layer_bytes(b, counts[b]); });
+    std::size_t rem_extra = extra_bytes, rem_arena = arena_bytes;
+    for (int idx = 0; idx < nact; ++idx) {
+      const int l = order[idx];
+      const std::size_t need = layer_bytes(l, counts[l]);
+      if (need <= rem_extra) {
+        pool_of[l] = 0;
+        rem_extra -= need;
+      } else if (need <= rem_arena) {
+        pool_of[l] = 1;
+        rem_arena -= need;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
 
   // Water-fill extra hot experts across cold layers (loop layers weighted 3x by visit count).
+  std::array<bool, LAYERS> capped{};
+  std::array<int, LAYERS> pool_of{};
   int total_lent = 0;
   while (true) {
     int best_l = -1;
     double best_score = 1e30;
     for (int l = 0; l < LAYERS; ++l) {
-      if (per_ex[l] == 0 || per_ex[l] > avail) continue;
+      if (per_ex[l] == 0 || capped[l]) continue;
       const int cur = weights_.experts_hot[l] + lend_n[l];
       if (cur >= weights_.experts_keep[l]) continue;
       const double score = double(cur) / (is_loop_layer(l) ? 3.0 : 1.0);
@@ -527,44 +577,67 @@ void Runtime::setup_prefill_lend(void* arena, std::size_t arena_bytes) {
     }
     if (best_l < 0) break;
     ++lend_n[best_l];
-    avail -= per_ex[best_l];
-    ++total_lent;
+    std::array<int, LAYERS> trial_pool{};
+    if (pack_pools(lend_n, trial_pool)) {
+      pool_of = trial_pool;
+      ++total_lent;
+    } else {
+      --lend_n[best_l];
+      capped[best_l] = true;
+    }
   }
   if (total_lent == 0) return;
 
   std::array<kernels::moe::ExpertLend, LAYERS> table{};
-  char* dst = static_cast<char*>(arena);
-  int layers_lent = 0;
-  auto carve_copy = [&](const Tensor& t, int first, int count, std::size_t eb, bool pad_zero) -> void* {
+  char* dst_extra = static_cast<char*>(extra);
+  char* dst_arena = static_cast<char*>(arena);
+  int layers_lent = 0, perm_experts = 0, arena_experts = 0;
+  auto carve_copy = [&](char*& dst, bool permanent, const Tensor& t, int first, int count, std::size_t eb,
+                        bool pad_zero) -> void* {
     void* p = dst;
     const std::size_t bytes = std::size_t(count) * eb;
-    lend_copies_.push_back(LendCopy{p, static_cast<const char*>(t.data) + std::size_t(first) * eb, bytes, pad_zero});
+    const void* src = static_cast<const char*>(t.data) + std::size_t(first) * eb;
+    if (permanent) {
+      CUDA_CHECK(cudaMemcpyAsync(p, src, bytes, cudaMemcpyDefault, stream_));
+      if (pad_zero) CUDA_CHECK(cudaMemsetAsync(static_cast<char*>(p) + bytes, 0, 16, stream_));
+    } else {
+      lend_copies_.push_back(LendCopy{p, src, bytes, pad_zero});
+    }
     dst += carved(bytes + (pad_zero ? 16 : 0));
     return p;
   };
   for (int l = 0; l < LAYERS; ++l) {
     if (lend_n[l] == 0) continue;
     ++layers_lent;
+    const bool perm = pool_of[l] == 0;
+    char*& dst = perm ? dst_extra : dst_arena;
+    if (perm) perm_experts += lend_n[l];
+    else arena_experts += lend_n[l];
     const int first = weights_.experts_hot[l];
     const int count = lend_n[l];
     const Experts& ex = weights_.layers[l].experts;
     table[l].first = first;
     table[l].count = count;
-    table[l].w13 = carve_copy(ex.w13, first, count, b13[l], false);
-    table[l].w13_scale = carve_copy(ex.w13_scale, first, count, b13s[l], true);
-    table[l].w2 = carve_copy(ex.w2, first, count, b2[l], false);
-    table[l].w2_scale = carve_copy(ex.w2_scale, first, count, b2s[l], true);
+    table[l].w13 = carve_copy(dst, perm, ex.w13, first, count, b13[l], false);
+    table[l].w13_scale = carve_copy(dst, perm, ex.w13_scale, first, count, b13s[l], true);
+    table[l].w2 = carve_copy(dst, perm, ex.w2, first, count, b2[l], false);
+    table[l].w2_scale = carve_copy(dst, perm, ex.w2_scale, first, count, b2s[l], true);
   }
-  const std::size_t used = std::size_t(dst - static_cast<char*>(arena));
-  if (used > arena_bytes) throw std::logic_error("setup_prefill_lend: exceeded arena_bytes");
+  const std::size_t used_extra = extra ? std::size_t(dst_extra - static_cast<char*>(extra)) : 0;
+  const std::size_t used_arena = arena ? std::size_t(dst_arena - static_cast<char*>(arena)) : 0;
+  if (used_extra > extra_bytes || used_arena > arena_bytes)
+    throw std::logic_error("setup_prefill_lend: exceeded pool capacity");
+  lend_total_ = total_lent;
   CUDA_CHECK(cudaMemcpy(decoder_->lend_table(), table.data(), sizeof(table), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemset(decoder_->lend_active(), 0, sizeof(int)));
-  spdlog::info("prefill arena lend: +{} decode experts across {} layers ({:.1f} / {:.1f} MiB)", total_lent, layers_lent,
-               double(used) / (1024.0 * 1024.0), double(arena_bytes) / (1024.0 * 1024.0));
+  spdlog::info("prefill arena lend: +{} decode experts across {} layers (arena: +{} / {:.1f}/{:.1f} MiB, permanent: +{} / {:.1f}/{:.1f} MiB)",
+               total_lent, layers_lent, arena_experts, double(used_arena) / (1024.0 * 1024.0),
+               double(arena_bytes) / (1024.0 * 1024.0), perm_experts, double(used_extra) / (1024.0 * 1024.0),
+               double(extra_bytes) / (1024.0 * 1024.0));
 }
 
 void Runtime::populate_prefill_lend() {
-  if (lend_copies_.empty() || lend_populated_) return;
+  if (lend_total_ == 0 || lend_populated_) return;
   for (const LendCopy& c : lend_copies_) {
     CUDA_CHECK(cudaMemcpyAsync(c.dst, c.src, c.bytes, cudaMemcpyDefault, stream_));
     if (c.pad_zero) CUDA_CHECK(cudaMemsetAsync(static_cast<char*>(c.dst) + c.bytes, 0, 16, stream_));

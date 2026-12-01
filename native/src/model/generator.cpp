@@ -166,7 +166,6 @@ class EngineGenerator final : public Generator {
         token_(sizeof(std::int32_t)),
         host_token_(sizeof(std::int32_t)) {
     if (options.prefill_chunk < 1) throw std::invalid_argument("prefill_chunk must be positive");
-    rt_.setup_prefill_lend(prefiller_.lend_arena(), prefiller_.lend_arena_bytes());
     if (options.spec) {
       drafter_ = std::make_unique<Drafter>(options.model_dir, rt_.weights(), options.max_ctx, rt_.stream(),
                                            options.spec_shortlist_rows);
@@ -186,9 +185,35 @@ class EngineGenerator final : public Generator {
     checkpoint_drafter_ = carved(rt_.checkpoint_bytes());
     checkpoint_logits_ = checkpoint_drafter_ + (drafter_ ? carved(drafter_->checkpoint_bytes()) : 0);
     checkpoint_ = std::make_unique<PinnedHostBuffer>(checkpoint_logits_ + logits_.bytes);
-    // the vision tower's weights are resident: loaded before the park budget below is measured
+    // the vision tower's weights are resident: loaded before extra lend and park budgets are measured
     if (options.vision) vision_ = std::make_unique<VisionEncoder>(options.model_dir, rt_.stream());
     CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+    {
+      const std::size_t cold = rt_.cold_expert_bytes();
+      const std::size_t arena_b = prefiller_.lend_arena_bytes();
+      const std::size_t need_extra = cold > arena_b ? cold - arena_b : 0;
+      const bool lend_enabled = [] {
+        const char* e = std::getenv("INGINE_PREFILL_LEND");
+        return !e || std::atoi(e) != 0;
+      }();
+      if (lend_enabled && need_extra > 0) {
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const char* res_env = std::getenv("INGINE_LEND_RESERVE_MIB");
+        const std::size_t reserve =
+            (res_env ? std::size_t(std::max(0, std::atoi(res_env))) : std::size_t(vision_ ? 512 : 256)) << 20;
+        const bool use_headroom = [] {
+          const char* e = std::getenv("INGINE_LEND_HEADROOM");
+          return e && std::atoi(e) != 0;
+        }();
+        const std::size_t cap = use_headroom ? need_extra : std::min(need_extra, prefiller_.reclaimed_bytes());
+        const std::size_t avail = free > reserve ? free - reserve : 0;
+        const std::size_t grant = std::min(cap, avail) & ~std::size_t(255);
+        if (grant >= (8u << 20)) extra_lend_ = DeviceBuffer(grant);
+      }
+      rt_.setup_prefill_lend(prefiller_.lend_arena(), prefiller_.lend_arena_bytes(), extra_lend_.p, extra_lend_.bytes);
+      CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+    }
     if (options.park_host_mb > 0) {
       park_budget_ = std::size_t(options.park_host_mb) << 20;
     } else if (options.park_mb < 0) {  // leave room for the workspaces a long prefill adds later
@@ -718,6 +743,7 @@ class EngineGenerator final : public Generator {
   std::unique_ptr<SpecLoop> spec_;
   std::unique_ptr<VisionEncoder> vision_;  // image input (RuntimeOptions::vision)
   ImageEmbedCache image_embed_cache_;      // host RAM LRU cache for encoded vision rows
+  DeviceBuffer extra_lend_;                // permanent reclaimed-scratch pool for extra GPU decode experts
   DeviceBuffer chunk_tokens_, logits_, token_, taps_;
   PinnedHostBuffer host_token_;
   // prompt checkpoint (save_checkpoint) and the prompt it holds (empty: none)

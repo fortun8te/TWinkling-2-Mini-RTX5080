@@ -58,6 +58,8 @@ class Prefiller {
   // Contiguous scratch arena (idle between Prefiller::run() calls; lent to decode for cold-expert caching).
   void* lend_arena() const { return arena_.p; }
   std::size_t lend_arena_bytes() const { return arena_.bytes; }
+  // Scratch bytes reclaimed vs legacy prefill arena (inline relative bias + reconstructed loop messages + compact act).
+  std::size_t reclaimed_bytes() const { return reclaimed_bytes_; }
   // Ensure the async expert-staging stream waits for `s` before writing into `stage_` on the next run().
   void sync_transfer_after_stream(cudaStream_t s);
 
@@ -77,7 +79,10 @@ class Prefiller {
   float *B0_, *B1_, *B2_[PASSES], *E_[PASSES], *hid_, *part_, *y_, *y2_;
   __nv_bfloat16 *xin_, *xm_, *xf_;
   float *mixf_, *msgs_, *mixm_;
+  float2* msg_coef_ = nullptr;
+  float* msg_inv_ = nullptr;
   __nv_bfloat16 *proj_, *q_, *rel16_, *rel_, *krows_, *vrows_, *attn_out_, *wo_out_;
+  __nv_bfloat16* rel_proj_t_ = nullptr;  // [LAYERS, REL_EXTENT, D_REL] persistent BF16 transposed rel_proj
   int* kpos_;
   int4* bounds_;
   __nv_bfloat16 *gin_, *g16_;
@@ -89,6 +94,9 @@ class Prefiller {
   __nv_bfloat16 *act_, *down_, *moe_sum_;
   __nv_bfloat16* wscratch_;  // dequantized FP8 rows of wproj / wo (BF16 fallback only)
   bool fp8_dense_ = false;
+  bool inline_rel_ = true;
+  bool loop_tc_ = true;
+  std::size_t reclaimed_bytes_ = 0;
   uint8_t* qbuf_ = nullptr;  // shared scratch for MXFP8 dense + NVFP4 MoE activation quantization
   std::size_t qbuf_bytes_ = 0;
   std::int64_t* ids_;

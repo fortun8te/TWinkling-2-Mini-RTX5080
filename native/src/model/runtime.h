@@ -198,9 +198,11 @@ class Runtime {
   void stage_expert_routes();
   void count_expert_routes(int width, int committed, ExpertRouteStats& totals) const;
 
-  // Prefiller arena lending: reuse the idle prefill scratch + staging arena during decode to cache extra
-  // cold experts in VRAM (0 extra VRAM, bit-identical, CUDA-graph safe).
-  void setup_prefill_lend(void* arena, std::size_t arena_bytes);
+  // Total bytes of host-resident (cold) experts across all tiered layers (for sizing reclaimed lend pools).
+  std::size_t cold_expert_bytes() const;
+  // Prefiller arena lending: reuse the idle prefill scratch + staging arena during decode (and optional
+  // permanent reclaimed VRAM pool `extra`) to cache extra cold experts in VRAM (bit-identical, CUDA-graph safe).
+  void setup_prefill_lend(void* arena, std::size_t arena_bytes, void* extra = nullptr, std::size_t extra_bytes = 0);
   void populate_prefill_lend();
   void vacate_prefill_lend();
 
@@ -239,6 +241,7 @@ class Runtime {
   std::unique_ptr<PinnedHostBuffer> expert_routes_host_;
   std::vector<std::array<std::size_t, EXPERTS>> expert_host_bytes_;
   std::vector<LendCopy> lend_copies_;
+  int lend_total_ = 0;
   bool lend_populated_ = false;
 };
 
