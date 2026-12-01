@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cstdio>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <stdexcept>
@@ -55,6 +56,10 @@ class EngineGenerator final : public Generator {
   int max_model_len() const override { return options_.max_ctx; }
 
   bool supports_images() const override { return vision_ != nullptr; }
+  int spec_draft_window() const override {
+    const auto widths = rt_.verify_widths();
+    return drafter_ && !widths.empty() ? *std::max_element(widths.begin(), widths.end()) - 1 : 0;
+  }
 
  private:
   EngineGenerator(const RuntimeOptions& options, std::unique_ptr<Runtime> runtime)
@@ -137,7 +142,8 @@ class EngineGenerator final : public Generator {
     // conversation. A mapping failure leaves its prefix and parked checkpoints intact.
     rt_.state().ensure_full_rows(n + std::max(0, max_new_tokens) + reserve);
     try {
-      prefill(prompt, full_prompt.images, stats);
+      const bool use_flash = flash_ && (sampling.temperature <= 0.f || !sampling.forced.empty());
+      prefill(prompt, full_prompt.images, use_flash, stats);
       stats.prompt_tokens = n;
       stats.image_tokens = image_tokens;
       if (spec_) {
@@ -277,20 +283,20 @@ class EngineGenerator final : public Generator {
   // apart. The vision tower encodes an image when the first chunk that holds some of its tokens is reached
   // (images inside the reused prefix are not encoded again), and the Prefiller writes its rows over the
   // embeddings of its tokens; an image may span chunks.
-  void prefill(std::span<const std::int32_t> ids, std::span<const PromptImage> images, GenerateStats& stats) {
+  void prefill(std::span<const std::int32_t> ids, std::span<const PromptImage> images, bool use_flash,
+               GenerateStats& stats) {
     const std::vector<std::int32_t>& prev = tokens_in_state_;
     const std::size_t n = ids.size();
-    // DFlash2 (no checkpoint support yet): only exact in-step extension is reused; DSpark is not advanced
-    // during DFlash2 decoding, so its length check also forces a fresh prefill after a DFlash2 generation.
-    const bool drafter_in_step = (!drafter_ || drafter_->length() == int(prev.size())) &&
-                                 (!flash_ || flash_->length() == int(prev.size()));  // else a row is missing
+    // Only the active drafter (DFlash2 when use_flash, else DSpark) needs to stay in step with prev.
+    const bool drafter_in_step = use_flash ? (flash_->length() == int(prev.size()))
+                                           : (!drafter_ || drafter_->length() == int(prev.size()));
     State& st = rt_.state();
     const cudaStream_t stream = rt_.stream();
     const bool extend =
         drafter_in_step && !prev.empty() && prev.size() < n && std::equal(prev.begin(), prev.end(), ids.begin());
-    const bool checkpoint = !flash_ && !extend && !checkpoint_ids_.empty() && checkpoint_ids_.size() <= n &&
+    const bool checkpoint = !use_flash && !extend && !checkpoint_ids_.empty() && checkpoint_ids_.size() <= n &&
                             std::equal(checkpoint_ids_.begin(), checkpoint_ids_.end(), ids.begin());
-    Parked* parked = flash_ ? nullptr : find_parked(ids, extend ? prev.size() : checkpoint ? checkpoint_ids_.size() : 0);
+    Parked* parked = use_flash ? nullptr : find_parked(ids, extend ? prev.size() : checkpoint ? checkpoint_ids_.size() : 0);
     std::size_t start = 0;
     if (parked) {
       // parking the live conversation may move the parked list (never evicting the one to restore)
@@ -317,6 +323,7 @@ class EngineGenerator final : public Generator {
       stats.reuse = Reuse::None;
     }
     st.length = int(start);  // decode steps advance the state without its host-side length
+    if (on_prefill_start) on_prefill_start(int(start), int(n));
     const std::size_t chunk = std::size_t(options_.prefill_chunk);
     struct Encoded {
       const PromptImage* image;
@@ -360,15 +367,32 @@ class EngineGenerator final : public Generator {
                                  cudaMemcpyHostToDevice, stream));
       const std::size_t chunk_end = s + std::size_t(T);
       const std::size_t dspark_keep =
-          drafter_ ? std::max<std::size_t>(std::size_t(drafter_->ctx()), std::size_t(WINDOW)) : 0;
-      const bool need_dspark_chunk = drafter_ && (chunk_end > (n > dspark_keep ? n - dspark_keep : 0));
-      const bool need_taps = need_dspark_chunk || flash_;
+          (!use_flash && drafter_) ? std::max<std::size_t>(std::size_t(drafter_->ctx()), std::size_t(WINDOW)) : 0;
+      const bool need_dspark_chunk = !use_flash && drafter_ && (chunk_end > (n > dspark_keep ? n - dspark_keep : 0));
+      const bool need_flash_chunk =
+          use_flash && (chunk_end > (n > std::size_t(DFlash2::window) ? n - std::size_t(DFlash2::window) : 0));
+      const bool need_taps = need_dspark_chunk || need_flash_chunk;
       float* chunk_logits = (chunk_end == n) ? static_cast<float*>(logits_.p) : nullptr;
       Tensor taps;
       if (need_taps) taps = rm(taps_.p, DType::BF16, {T, NUM_TAPS, HIDDEN});
       prefiller_.run(st, static_cast<const std::int32_t*>(chunk_tokens_.p), T, int(s), chunk_logits,
                      need_taps ? &taps : nullptr, rows);
-      if (drafter_) {
+      if (on_prefill_chunk) {  // count the chunk once the GPU has run it, without waiting for it here
+        struct Done {
+          const std::function<void(int)>* f;
+          int tokens;
+        };
+        auto done = std::make_unique<Done>(Done{&on_prefill_chunk, T});
+        CUDA_CHECK(cudaLaunchHostFunc(
+            stream,
+            [](void* p) {
+              const std::unique_ptr<Done> d(static_cast<Done*>(p));
+              (*d->f)(d->tokens);
+            },
+            done.get()));
+        done.release();
+      }
+      if (!use_flash && drafter_) {
         // Only note the tail 6144 prompt tokens so long prompts do not fill CONTEXT_ROWS with early filler
         // and lock out the end of the prompt + generated tokens.
         const std::size_t tail_start = n > 6144 ? n - 6144 : 0;
@@ -378,11 +402,16 @@ class EngineGenerator final : public Generator {
         }
         drafter_->commit(need_dspark_chunk ? static_cast<const __nv_bfloat16*>(taps_.p) : nullptr, T, int(s), int(n));
       }
-      if (flash_) flash_->commit(static_cast<const __nv_bfloat16*>(taps_.p), T, int(s), false);
+      if (use_flash)
+        flash_->commit(need_flash_chunk ? static_cast<const __nv_bfloat16*>(taps_.p) : nullptr, T, int(s), false,
+                       int(n));
     }
     if (!encoded.empty()) CUDA_CHECK(cudaStreamSynchronize(stream));  // queued chunks read the rows freed here
     tokens_in_state_.assign(ids.begin(), ids.end());
-    if (start < n) save_checkpoint();
+    if (!use_flash && start < n)
+      save_checkpoint();
+    else if (use_flash)
+      checkpoint_ids_.clear();
     stats.reused_tokens = int(start);
   }
 

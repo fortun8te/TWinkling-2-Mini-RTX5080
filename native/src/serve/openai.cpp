@@ -220,10 +220,12 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     kwargs.erase("enable_thinking");
   }
   if (!enable_thinking.is_boolean()) throw BadRequest("'enable_thinking' must be a boolean", "enable_thinking");
+  const bool thinking_enabled = enable_thinking.get<bool>();
+  if (effort.is_null() && !thinking_enabled) effort = Json("none");
 
   text::ChatOptions options;
   options.reasoning_effort = std::move(effort);
-  options.enable_thinking = enable_thinking.get<bool>();
+  options.enable_thinking = thinking_enabled;
   options.template_kwargs = std::move(kwargs);
   const auto messages = body.find("messages");
   const auto tools = body.find("tools");
@@ -275,6 +277,8 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
   req.max_new_tokens = int(std::min(max_tokens.value_or(room), room));
   req.prompt_ids = std::move(prompt.ids);
   req.prefill_ids = std::move(prompt.prefill_ids);
+  req.forbid_thinking = !thinking_enabled;
+  req.tools_declared = (tools != body.end() && tools->is_array() && !tools->empty());
   return req;
 }
 

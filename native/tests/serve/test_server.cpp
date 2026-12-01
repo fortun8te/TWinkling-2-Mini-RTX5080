@@ -331,6 +331,39 @@ void test_models_and_health() {
   CHECK(request(s->port(), "POST", "/v1/completions", "{}").status == 404);
 }
 
+// The value of an unlabelled (or exactly labelled) series in a /metrics body; -1 when absent.
+double metric(const std::string& body, const std::string& series) {
+  const std::string key = "\n" + series + " ";
+  const size_t at = ("\n" + body).find(key);
+  return at == std::string::npos ? -1 : std::stod(body.substr(at + key.size() - 1));
+}
+
+void test_metrics() {
+  auto s = serve();
+  Response r0 = request(s->port(), "GET", "/metrics");
+  CHECK(r0.status == 200 && header(r0.headers, "Content-Type").starts_with("text/plain"));
+  CHECK(r0.body.find("ingine_model_info{model_name=\"inkling-test\",speculative_backend=\"none\"} 1\n") !=
+        std::string::npos);
+  CHECK(metric(r0.body, "ingine_max_context_tokens") == (1 << 20));
+  CHECK(metric(r0.body, "ingine_requests_total{outcome=\"completed\"}") == 0);
+  CHECK(metric(r0.body, "ingine_generation_tokens_total") == 0);
+  CHECK(metric(r0.body, "ingine_spec_decode_draft_window") == 0);
+  CHECK(metric(r0.body, "ingine_image_cache_hits_total") == 0);
+  Chat a = chat(s->port(), Json::object());
+  Chat b = chat(s->port(), {{"stream", true}});
+  CHECK(a.status == 200 && b.status == 200);
+  const std::string m = request(s->port(), "GET", "/metrics").body;
+  const double prompt = double(render(MSGS).ids.size());
+  CHECK(metric(m, "ingine_requests_total{outcome=\"completed\"}") == 2);
+  CHECK(metric(m, "ingine_requests_total{outcome=\"failed\"}") == 0);
+  CHECK(metric(m, "ingine_requests_running") == 0 && metric(m, "ingine_requests_waiting") == 0);
+  CHECK(metric(m, "ingine_prompt_tokens_total") == 2 * prompt);
+  CHECK(metric(m, "ingine_prefill_tokens_total") + metric(m, "ingine_prompt_tokens_cached_total") == 2 * prompt);
+  CHECK(metric(m, "ingine_generation_tokens_total") == 2 * double(encoded_len(THINK_TEXT)));
+  CHECK(metric(m, "ingine_time_to_first_token_seconds_count") == 2);
+  CHECK(metric(m, "ingine_time_to_first_token_seconds_sum") >= 0);
+}
+
 void test_non_streaming() {
   auto s = serve();
   Chat r = chat(s->port(), {{"model", "whatever"}});
@@ -426,6 +459,59 @@ void test_thinking_controls() {
   CHECK(s->gen->calls().back().prompt_ids == render(MSGS, "max").ids);
   chat(s->port(), {{"chat_template_kwargs", {{"reasoning_effort", "low"}}}});
   CHECK(s->gen->calls().back().prompt_ids == render(MSGS, "low").ids);
+  // Omitted reasoning_effort with enable_thinking:false defaults to effort "none".
+  Chat r0 = chat(s->port(), {{"chat_template_kwargs", {{"enable_thinking", false}}}});
+  CHECK(r0.status == 200);
+  CHECK(s->gen->calls().back().prompt_ids == render(MSGS, "none", false).ids);
+}
+
+void test_forbidden_thinking_channel() {
+  const std::string reply =
+      "{\"a\":1}<|end_message|><|message_model|><|content_thinking|>second thoughts<|end_message|>"
+      "<|message_model|><|content_text|>{\"a\":2}<|end_message|><|content_model_end_sampling|>";
+  auto s = serve(reply, 0.002);
+  Chat r = chat(s->port(), {{"chat_template_kwargs", {{"enable_thinking", false}}}});
+  CHECK(r.status == 500);
+  CHECK(r.body["error"]["type"] == "server_error" && r.body["error"]["code"] == 500);
+  CHECK(r.body["error"]["message"].get<std::string>().find("forbidden thinking channel") != std::string::npos);
+
+  Chat sr = chat(s->port(), {{"chat_template_kwargs", {{"enable_thinking", false}}}, {"stream", true}});
+  CHECK(sr.status == 200 && sr.body.size() >= 2 && sr.body.back() == "[DONE]");
+  const Json& err_ev = sr.body[sr.body.size() - 2];
+  CHECK(err_ev.contains("error") &&
+        err_ev["error"]["message"].get<std::string>().find("forbidden thinking channel") != std::string::npos);
+  std::string content;
+  for (size_t i = 0; i + 2 < sr.body.size(); ++i) {
+    const Json& ev = sr.body[i];
+    if (!ev.contains("choices") || ev["choices"].empty()) continue;
+    const Json& ch = ev["choices"][0];
+    CHECK(ch["finish_reason"].is_null());
+    const Json& delta = ch["delta"];
+    CHECK(!delta.contains("reasoning_content"));
+    if (delta.contains("content") && delta["content"].is_string()) content += delta["content"].get<std::string>();
+  }
+  CHECK(content == "{\"a\":1}");
+  wait_for([&] { return !health(s->port())["running"].get<bool>(); });
+}
+
+void test_stray_tool_rescue() {
+  const std::string reply =
+      "<|message_model|><|content_text|>Checking.<|end_message|>"
+      "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"ls /tmp\"}}"
+      "<|end_message|><|content_model_end_sampling|>";
+  auto s = serve(reply, 0.001);
+  // Without tools: rescued into fenced content, no tool_calls, finish_reason="stop".
+  Chat r = chat(s->port(), Json::object());
+  CHECK(r.status == 200);
+  CHECK(r.body["choices"][0]["finish_reason"] == "stop");
+  CHECK(!r.body["choices"][0]["message"].contains("tool_calls"));
+  CHECK(r.body["choices"][0]["message"]["content"] == "Checking.\n\n```bash\nls /tmp\n```\n");
+  // With tools declared: normal strict tool_calls behavior preserved.
+  Chat rt = chat(s->port(), {{"tools", TOOLS}});
+  CHECK(rt.status == 200);
+  CHECK(rt.body["choices"][0]["finish_reason"] == "tool_calls");
+  CHECK(rt.body["choices"][0]["message"]["tool_calls"].size() == 1);
+  CHECK(rt.body["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "bash");
 }
 
 void test_sampling_and_max_tokens() {
@@ -831,12 +917,15 @@ int main() {
   g_fmt = &fmt;
   const std::vector<std::pair<std::string, std::function<void()>>> tests = {
       {"models_and_health", test_models_and_health},
+      {"metrics", test_metrics},
       {"non_streaming", test_non_streaming},
       {"streaming_matches_non_streaming[False]", [] { test_streaming_matches_non_streaming(false); }},
       {"streaming_matches_non_streaming[True]", [] { test_streaming_matches_non_streaming(true); }},
       {"tool_call_streaming", test_tool_call_streaming},
       {"tool_round_trip_prompt", test_tool_round_trip_prompt},
       {"thinking_controls", test_thinking_controls},
+      {"forbidden_thinking_channel", test_forbidden_thinking_channel},
+      {"stray_tool_rescue", test_stray_tool_rescue},
       {"sampling_and_max_tokens", test_sampling_and_max_tokens},
       {"sampling_defaults", test_sampling_defaults},
       {"context_limit", test_context_limit},

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -48,6 +49,16 @@ Job::Job(std::vector<int32_t> prompt_ids_, int max_new_tokens_, model::Sampling 
 std::optional<Clock::time_point> Job::t_start() const {
   std::lock_guard lock(mutex_);
   return t_start_;
+}
+
+std::optional<model::GenerateStats> Job::stats() const {
+  std::lock_guard lock(mutex_);
+  return stats_;
+}
+
+void Job::set_stats(const model::GenerateStats& st) {
+  std::lock_guard lock(mutex_);
+  stats_ = st;
 }
 
 JobBatch Job::take(Clock::duration timeout) {
@@ -97,14 +108,34 @@ Scheduler::Scheduler(model::Generator& generator, std::vector<int32_t> stop_ids,
       stop_list_(std::move(stop_ids)),
       stop_ids_(stop_list_.begin(), stop_list_.end()),
       max_queue_(max_queue),
-      thread_([this] { loop(); }) {}
+      thread_([this] { loop(); }) {
+  generator_.on_prefill_start = [this](int reused, int prompt) {
+    prefill_counted_ = true;
+    counters_.prompt_tokens.fetch_add(std::uint64_t(prompt), std::memory_order_relaxed);
+    counters_.reused_tokens.fetch_add(std::uint64_t(reused), std::memory_order_relaxed);
+  };
+  generator_.on_prefill_chunk = [this](int tokens) {
+    counters_.prefilled_tokens.fetch_add(std::uint64_t(tokens), std::memory_order_relaxed);
+  };
+}
+
+// Generators without the prefill hooks (FakeGenerator): count the prompt when the request ends.
+void Scheduler::count_prompt(const model::GenerateStats& st) {
+  constexpr auto r = std::memory_order_relaxed;
+  counters_.prompt_tokens.fetch_add(std::uint64_t(st.prompt_tokens), r);
+  counters_.reused_tokens.fetch_add(std::uint64_t(st.reused_tokens), r);
+  counters_.prefilled_tokens.fetch_add(std::uint64_t(std::max(0, st.prompt_tokens - st.reused_tokens)), r);
+}
 
 Scheduler::~Scheduler() { close(); }
 
 bool Scheduler::submit(std::shared_ptr<Job> job) {
   {
     std::lock_guard lock(mutex_);
-    if (closed_ || int(waiting_.size()) + (active_ != nullptr) > max_queue_) return false;
+    if (closed_ || int(waiting_.size()) + (active_ != nullptr) > max_queue_) {
+      counters_.rejected.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
     waiting_.push_back(std::move(job));
   }
   cv_.notify_all();
@@ -112,6 +143,7 @@ bool Scheduler::submit(std::shared_ptr<Job> job) {
 }
 
 void Scheduler::withdraw(const std::shared_ptr<Job>& job) {
+  job->withdrawn_.store(true, std::memory_order_release);
   job->cancel();
   std::lock_guard lock(mutex_);
   auto it = std::find(waiting_.begin(), waiting_.end(), job);
@@ -150,6 +182,8 @@ void Scheduler::loop() {
       waiting_.pop_front();
     }
     run(*job);
+    if (job->withdrawn_.load(std::memory_order_acquire))
+      counters_.cancelled.fetch_add(1, std::memory_order_relaxed);
     job->finish();
     std::lock_guard lock(mutex_);
     active_ = nullptr;
@@ -160,6 +194,8 @@ void Scheduler::run(Job& job) {
   if (job.cancelled()) return;
   job.started();
   int n = 0;
+  bool first = true;
+  prefill_counted_ = false;
   std::vector<int32_t> out;
   const auto on_tokens = [&](std::span<const int32_t> tokens) -> bool {
     out.clear();
@@ -176,12 +212,36 @@ void Scheduler::run(Job& job) {
         break;
       }
     }
+    if (!out.empty()) {
+      if (first) {
+        first = false;
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - job.t_submit);
+        counters_.ttft_micros.fetch_add(std::uint64_t(us.count()), std::memory_order_relaxed);
+        counters_.ttft_count.fetch_add(1, std::memory_order_relaxed);
+      }
+      counters_.generation_tokens.fetch_add(out.size(), std::memory_order_relaxed);
+    }
     job.push(out);
     return more;
   };
   try {
     const model::GenerateStats st = generator_.generate(model::Prompt{job.prompt_ids, job.images}, job.max_new_tokens,
                                                         job.sampling, stop_list_, on_tokens);
+    job.set_stats(st);
+    {
+      auto& c = counters_;
+      constexpr auto r = std::memory_order_relaxed;
+      if (!prefill_counted_) count_prompt(st);  // generators without the hooks (FakeGenerator)
+      c.image_tokens.fetch_add(std::uint64_t(st.image_tokens), r);
+      c.images_encoded.fetch_add(std::uint64_t(st.images_encoded), r);
+      c.image_cache_hits.fetch_add(std::uint64_t(st.images_cached), r);
+      c.spec_rounds.fetch_add(std::uint64_t(st.spec_rounds), r);
+      c.spec_drafted.fetch_add(std::uint64_t(st.spec_drafted), r);
+      c.spec_accepted.fetch_add(std::uint64_t(st.spec_accepted), r);
+      c.prefill_micros.fetch_add(std::uint64_t(st.prefill_seconds * 1e6), r);
+      c.decode_micros.fetch_add(std::uint64_t(st.decode_seconds * 1e6), r);
+      if (!job.withdrawn_.load(std::memory_order_acquire)) c.completed.fetch_add(1, r);
+    }
     // prefix reuse of the prompt: the path, the tokens reused and prefilled, the prefill time
     server_log().info("{}: reuse={} reused={} prefilled={} prefill={:.3f}s", job.id, model::to_string(st.reuse),
                       st.reused_tokens, st.prompt_tokens - st.reused_tokens, st.prefill_seconds);
@@ -207,15 +267,17 @@ void Scheduler::run(Job& job) {
                         routes.committed_device_pairs, routes.committed_host_pairs, routes.host_logical_bytes,
                         routes.host_unique_logical_bytes);
     }
-    if (!job.images.empty()) {  // images: all of the prompt, those the vision tower encoded now, its time
-      server_log().info("{}: images={} image_tokens={} encoded={} vit={:.3f}s", job.id, job.images.size(),
-                        st.image_tokens, st.images_encoded, st.vision_seconds);
+    if (!job.images.empty()) {  // images: all of the prompt, those encoded now, cache hits, ViT time
+      server_log().info("{}: images={} image_tokens={} encoded={} cached={} vit={:.3f}s", job.id, job.images.size(),
+                        st.image_tokens, st.images_encoded, st.images_cached, st.vision_seconds);
     }
   } catch (const std::exception& e) {  // report to the client instead of killing the worker
     server_log().error("generator failed: {}: {}", type_name(e), e.what());
+    counters_.failed.fetch_add(1, std::memory_order_relaxed);
     job.fail("generation failed: " + type_name(e) + ": " + e.what());
   } catch (...) {
     server_log().error("generator failed: unknown exception");
+    counters_.failed.fetch_add(1, std::memory_order_relaxed);
     job.fail("generation failed: unknown exception");
   }
 }

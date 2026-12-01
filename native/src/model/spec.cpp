@@ -171,7 +171,7 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
   constexpr int kSuffixPause = 8;
   int suffix_rounds = 0, suffix_accepted = 0, try_suffix_after = 0, misses = 0;
   bool draft_ready = !lookup_enabled;
-  int emitted = 0, rounds = 0, accepted = 0;
+  int emitted = 0, rounds = 0, accepted = 0, drafted = 0;
   std::vector<std::int32_t> out{token};
   // the last verify call (none before the first round): its position, width and accepted drafts
   int round_P = -1, round_m = 0, round_acc = 0;
@@ -296,6 +296,7 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
     P += commit;
     ++rounds;
     accepted += acc;
+    drafted += r.m - 1;
     out.assign(r.drafts, r.drafts + acc);
     out.push_back(r.next);
   }
@@ -311,6 +312,7 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
   }
   stats.spec_rounds = rounds;
   stats.spec_accepted = accepted;
+  stats.spec_drafted = drafted;
   stats.spec_suffix_rounds = suffix_rounds;
   stats.spec_suffix_accepted = suffix_accepted;
 }
@@ -337,7 +339,7 @@ void SpecLoop::generate_flash(std::int32_t token, int max_new_tokens, const Samp
     CUDA_CHECK(cudaEventCreate(&events.back().e[i]));
     CUDA_CHECK(cudaEventRecord(events.back().e[i], stream));
   };
-  int emitted = 0, rounds = 0, accepted = 0;
+  int emitted = 0, rounds = 0, accepted = 0, drafted = 0;
   std::vector<std::int32_t> out{token};
   int round_P = -1, round_m = 0, round_acc = 0;
   for (;;) {
@@ -403,6 +405,7 @@ void SpecLoop::generate_flash(std::int32_t token, int max_new_tokens, const Samp
     P += acc + 1;
     ++rounds;
     accepted += acc;
+    drafted += r.m - 1;
     out.assign(r.drafts, r.drafts + acc);
     out.push_back(r.next);
   }
@@ -418,6 +421,7 @@ void SpecLoop::generate_flash(std::int32_t token, int max_new_tokens, const Samp
   }
   stats.spec_rounds = rounds;
   stats.spec_accepted = accepted;
+  stats.spec_drafted = drafted;
 }
 
 }  // namespace ingine::model

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <ctime>
 #include <functional>
 #include <optional>
@@ -82,12 +83,13 @@ void pump(Exchange& x, const std::function<bool()>& gone, const std::function<vo
       if (x.parser.finished()) x.job->cancel();  // stop string / stop token: nothing more to generate
     }
     if (batch.failure) x.failure = std::move(batch.failure);
+    if (x.parser.error() && !x.failure) x.failure = x.parser.error();
     if (x.parser.finished() || batch.end) {
       std::vector<text::Delta> d = x.parser.finish();
       deltas.insert(deltas.end(), std::make_move_iterator(d.begin()), std::make_move_iterator(d.end()));
     }
     if (!deltas.empty()) emit(deltas);
-    if (x.parser.finish_reason()) break;
+    if (x.parser.finish_reason() || x.parser.error()) break;
   }
 }
 
@@ -97,18 +99,34 @@ Json usage(const Exchange& x) {
   return Json{{"prompt_tokens", prompt}, {"completion_tokens", completion}, {"total_tokens", prompt + completion}};
 }
 
+bool stray_rescue_enabled() {
+  const char* v = std::getenv("INGINE_STRAY_TOOL_RESCUE");
+  return !(v && std::string_view(v) == "0");
+}
+
 void log_done(const Exchange& x) {
   const Clock::time_point now = Clock::now();
   const engine::Job& job = *x.job;
   const double queued = seconds(job.t_start().value_or(now) - job.t_submit);
   const int n = x.parser.num_tokens();
+  const double decode_wall = x.t_first ? seconds(now - *x.t_first) : 0.0;
   const std::string rate =
-      x.t_first && n > 1 ? fmt::format("{:.1f} tok/s", (n - 1) / std::max(seconds(now - *x.t_first), 1e-9)) : "-";
+      x.t_first && n > 1 ? fmt::format("{:.1f} tok/s", (n - 1) / std::max(decode_wall, 1e-9)) : "-";
   const std::string ttft = x.t_first ? fmt::format("{:.3f}s", seconds(*x.t_first - job.t_submit)) : "-";
   const auto& finish = x.parser.finish_reason();
-  engine::server_log().info("{}: prompt={} completion={} finish={} queued={:.3f}s ttft={} decode={}{}", job.id,
+  const auto st = job.stats();
+  std::string timing_split;
+  if (st) {
+    timing_split = fmt::format(" reuse={} reused={} prefilled={} prefill={:.3f}s vit={:.3f}s decode_s={:.3f}s",
+                               model::to_string(st->reuse), st->reused_tokens,
+                               std::max(0, st->prompt_tokens - st->reused_tokens), st->prefill_seconds,
+                               st->vision_seconds, st->decode_seconds);
+  }
+  const std::string rescued =
+      x.parser.stray_rescued() > 0 ? fmt::format(" stray_rescued={}", x.parser.stray_rescued()) : std::string();
+  engine::server_log().info("{}: prompt={} completion={} finish={} queued={:.3f}s ttft={} decode={}{}{}{}", job.id,
                             job.prompt_ids.size(), n, finish ? *finish : std::string("None"), queued, ttft, rate,
-                            x.failure ? " error=" + *x.failure : std::string());
+                            timing_split, rescued, x.failure ? " error=" + *x.failure : std::string());
 }
 
 void log_disconnected(const Exchange& x) {
@@ -142,6 +160,7 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
     : fmt_(fmt),
       model_id_(options.model_id.empty() ? generator.model_id() : options.model_id),
       max_model_len_(options.max_model_len ? options.max_model_len : generator.max_model_len()),
+      spec_draft_window_(generator.spec_draft_window()),
       sampling_defaults_(options.sampling),
       image_options_([&] {
         ImageOptions images = options.images;
@@ -168,6 +187,64 @@ void ChatServer::register_routes() {
   server_.Post(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) { handle_post(req, res); });
 }
 
+// Prometheus text exposition. The names follow NInfer's /metrics (ninfer_ -> ingine_) so that dashboards that
+// read one can read the other.
+std::string ChatServer::metrics_text() const {
+  const engine::SchedulerCounters& c = scheduler_.counters();
+  const engine::SchedulerStats st = scheduler_.stats();
+  constexpr auto r = std::memory_order_relaxed;
+  const auto v = [&](const std::atomic<std::uint64_t>& a) { return a.load(r); };
+  const auto secs = [&](const std::atomic<std::uint64_t>& a) { return double(a.load(r)) / 1e6; };
+  std::string label;
+  for (char ch : model_id_) {
+    if (ch == '\\' || ch == '"') label.push_back('\\');
+    if (ch == '\n') {
+      label += "\\n";
+      continue;
+    }
+    label.push_back(ch);
+  }
+  const std::uint64_t prompt = v(c.prompt_tokens), reused = v(c.reused_tokens);
+  std::string o;
+  const auto gauge = [&](const char* name, const char* help, const std::string& value) {
+    o += fmt::format("# HELP ingine_{0} {1}\n# TYPE ingine_{0} gauge\ningine_{0} {2}\n", name, help, value);
+  };
+  const auto counter = [&](const char* name, const char* help, const std::string& value) {
+    o += fmt::format("# HELP ingine_{0} {1}\n# TYPE ingine_{0} counter\ningine_{0} {2}\n", name, help, value);
+  };
+  o += "# HELP ingine_model_info Served model.\n# TYPE ingine_model_info gauge\n";
+  o += fmt::format("ingine_model_info{{model_name=\"{}\",speculative_backend=\"{}\"}} 1\n", label,
+                   spec_draft_window_ > 0 ? "dspark" : "none");
+  gauge("max_context_tokens", "Context limit (max_model_len).", std::to_string(max_model_len_));
+  gauge("requests_running", "Requests generating now.", std::to_string(st.running ? 1 : 0));
+  gauge("requests_waiting", "Requests waiting behind the running one.", std::to_string(st.waiting));
+  o += "# HELP ingine_requests_total Requests by outcome.\n# TYPE ingine_requests_total counter\n";
+  o += fmt::format("ingine_requests_total{{outcome=\"completed\"}} {}\n", v(c.completed));
+  o += fmt::format("ingine_requests_total{{outcome=\"cancelled\"}} {}\n", v(c.cancelled));
+  o += fmt::format("ingine_requests_total{{outcome=\"failed\"}} {}\n", v(c.failed));
+  o += fmt::format("ingine_requests_total{{outcome=\"rejected\"}} {}\n", v(c.rejected));
+  counter("prompt_tokens_total", "Prompt tokens (counted when the prefill starts).", std::to_string(prompt));
+  counter("prompt_tokens_cached_total", "Prompt tokens taken from the reused prefix.", std::to_string(reused));
+  counter("prefill_tokens_total", "Prompt tokens prefilled (live, per chunk run on the GPU).",
+          std::to_string(v(c.prefilled_tokens)));
+  counter("generation_tokens_total", "Generated tokens (live).", std::to_string(v(c.generation_tokens)));
+  counter("prefill_seconds_total", "Prefill time of ended requests.", fmt::format("{:.6f}", secs(c.prefill_micros)));
+  counter("decode_seconds_total", "Decode time of ended requests.", fmt::format("{:.6f}", secs(c.decode_micros)));
+  o += "# HELP ingine_time_to_first_token_seconds Submit to first token.\n"
+       "# TYPE ingine_time_to_first_token_seconds summary\n";
+  o += fmt::format("ingine_time_to_first_token_seconds_sum {:.6f}\n", secs(c.ttft_micros));
+  o += fmt::format("ingine_time_to_first_token_seconds_count {}\n", v(c.ttft_count));
+  gauge("spec_decode_draft_window", "Drafts a speculative round verifies at most.", std::to_string(spec_draft_window_));
+  counter("spec_decode_rounds_total", "Speculative rounds of ended requests.", std::to_string(v(c.spec_rounds)));
+  counter("spec_decode_draft_tokens_total", "Drafts verified.", std::to_string(v(c.spec_drafted)));
+  counter("spec_decode_accepted_tokens_total", "Drafts accepted.", std::to_string(v(c.spec_accepted)));
+  counter("image_tokens_total", "Image tokens in prompts of ended requests.", std::to_string(v(c.image_tokens)));
+  counter("images_encoded_total", "Images run through the vision tower.", std::to_string(v(c.images_encoded)));
+  counter("image_cache_hits_total", "Images served from the host embedding LRU cache.",
+          std::to_string(v(c.image_cache_hits)));
+  return o;
+}
+
 Json ChatServer::model_card() const {
   return Json{{"id", model_id_},
               {"object", "model"},
@@ -187,6 +264,9 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
                    {"waiting", st.waiting},
                    {"running", st.running},
                    {"max_queue", st.max_queue}});
+  } else if (path == "/metrics") {
+    res.status = 200;
+    res.set_content(metrics_text(), "text/plain; version=0.0.4; charset=utf-8");
   } else if (path == "/v1/models") {
     send_json(res, 200, Json{{"object", "list"}, {"data", Json::array({model_card()})}});
   } else if (path == "/v1/models/" + model_id_) {
@@ -236,7 +316,8 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
     send_error(res, 503, "server busy: request queue is full");
     return;
   }
-  text::StreamParser parser = fmt_.parser(request.prefill_ids, request.stop);
+  const bool rescue_stray = !request.tools_declared && stray_rescue_enabled();
+  text::StreamParser parser = fmt_.parser(request.prefill_ids, request.stop, {}, request.forbid_thinking, rescue_stray);
   auto x = std::make_shared<Exchange>(std::move(job), std::move(parser), std::move(request));
 
   if (!x->req.stream) {

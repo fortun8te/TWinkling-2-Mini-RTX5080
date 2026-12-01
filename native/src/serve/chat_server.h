@@ -1,5 +1,6 @@
 // OpenAI-compatible HTTP server (mirror of engine/ingine/server.py App/Handler/ChatServer): POST
-// /v1/chat/completions (streaming SSE and non-streaming), GET /v1/models[/<id>], GET /health.
+// /v1/chat/completions (streaming SSE and non-streaming), GET /v1/models[/<id>], GET /health, GET /metrics
+// (Prometheus text).
 //
 // cpp-httplib gives each connection a pool thread that validates the request, renders the prompt and submits a
 // Job to the Scheduler (full -> 503). The request thread drains the job's tokens, runs the StreamParser and
@@ -56,10 +57,12 @@ class ChatServer {
   void handle_post(const httplib::Request& req, httplib::Response& res);
   void complete(const httplib::Request& req, httplib::Response& res, ChatRequest request);
   Json model_card() const;
+  std::string metrics_text() const;
 
   const text::ChatFormat& fmt_;
   const std::string model_id_;
   const int max_model_len_;
+  const int spec_draft_window_;  // GET /metrics
   const model::Sampling sampling_defaults_;
   const ImageOptions image_options_;
   const int64_t created_;

@@ -83,12 +83,14 @@ struct GenerateStats {
   Reuse reuse = Reuse::None;
   double prefill_seconds = 0, decode_seconds = 0;
   int spec_rounds = 0, spec_accepted = 0;
+  int spec_drafted = 0;  // drafts verified over all rounds (verify width - 1 per round)
   int spec_suffix_rounds = 0, spec_suffix_accepted = 0;
   std::vector<SpecRoundRecord> spec_trace;
   ExpertRouteStats expert_routes;
   // Images: tokens of the prompt's images, how many images the vision tower encoded for this request (those
-  // not inside the reused prefix) and its time (part of prefill_seconds).
-  int image_tokens = 0, images_encoded = 0;
+  // not inside the reused prefix) and how many came from the host image-embedding cache; vision_seconds is
+  // part of prefill_seconds.
+  int image_tokens = 0, images_encoded = 0, images_cached = 0;
   double vision_seconds = 0;
 };
 
@@ -150,6 +152,13 @@ class Generator {
     return generate(prompt.ids, max_new_tokens, sampling, stop_ids, on_tokens);
   }
   virtual bool supports_images() const { return false; }
+  // Drafts a speculative round verifies at most (0 without speculation); GET /metrics reports it.
+  virtual int spec_draft_window() const { return 0; }
+  // Progress hooks for GET /metrics, optional for generators: on_prefill_start(reused, prompt) once per request
+  // when the reused prefix is known; on_prefill_chunk(tokens) as each prefill chunk finishes on the GPU (it runs
+  // in a CUDA host callback, so it must not call CUDA).
+  std::function<void(int, int)> on_prefill_start;
+  std::function<void(int)> on_prefill_chunk;
 };
 
 std::unique_ptr<Generator> make_generator(const RuntimeOptions& options);  // the model (ingine_model)

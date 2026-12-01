@@ -852,10 +852,20 @@ struct DFlash2::Impl {
     }
   }
 
-  void commit(const Bf* taps, int n, int start, bool decode) {
+  void commit(const Bf* taps, int n, int start, bool decode, int prompt_end = -1) {
     if (start != length || n < 0)
       throw std::invalid_argument("DFlash2 commit must append to the committed context");
     if (n == 0) return;
+    if (prompt_end < 0) prompt_end = start + n;
+    // Prompt chunks that will be completely overwritten before the end of the prompt never survive in the
+    // W-slot ring (Mia 0019): advance length without touching taps or launching GPU kernels.
+    const int live_from = decode ? start : std::max(start, prompt_end - W);
+    const int first_live = std::max(0, live_from - start);
+    if (first_live >= n) {
+      length += n;
+      return;
+    }
+    if (!taps) throw std::invalid_argument("DFlash2 commit: null taps for active chunk");
     if (!dump_dir.empty() && !dump_written) dump("taps.bf16", taps, std::size_t(n) * 4 * H, start != 0);
     profile.used = 0;
     profile.pending_commit = decode && profile.enabled;
@@ -866,7 +876,7 @@ struct DFlash2::Impl {
       CUDA_CHECK(cudaMemsetAsync(padded_taps + n * 4 * H, 0, (Block - n) * 4 * H * sizeof(Bf), s));
     }
     // Any earlier rows in an oversized commit are outside the resulting ring.
-    for (int first = std::max(0, n - W); first < n; first += CommitBatch) {
+    for (int first = std::max(first_live, n - W); first < n; first += CommitBatch) {
       const int count = std::min(CommitBatch, n - first);
       const int pos = start + first;
       const int projected_rows = decode_fp8 ? Block : count;
@@ -1373,8 +1383,8 @@ void DFlash2::restore_checkpoint(const void* src, int len) {
   d.profile.pending_commit = false;
 }
 
-void DFlash2::commit(const Bf* taps, int n, int start, bool decode) {
-  impl_->commit(taps, n, start, decode);
+void DFlash2::commit(const Bf* taps, int n, int start, bool decode, int prompt_end) {
+  impl_->commit(taps, n, start, decode, prompt_end);
 }
 
 const Bf* DFlash2::forward(const Bf* embeddings) { return impl_->forward(embeddings); }

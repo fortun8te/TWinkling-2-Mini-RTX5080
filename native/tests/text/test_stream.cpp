@@ -82,8 +82,72 @@ int main() {
     counter = 0;
     const Completion np = fmt.parse(tokens, prefill, stop, [&counter] { return "call_" + std::to_string(counter++); });
     c.expect(np.content == r.content && np.reasoning_content == r.reasoning_content && np.tool_calls == r.tool_calls &&
-                 np.finish_reason == r.finish_reason,
+                 np.finish_reason == r.finish_reason && !np.error.has_value(),
              note + ": parse() agrees with the stream");
+  }
+
+  // Ingine #6: entering <|content_thinking|> under forbid_thinking=true fails closed immediately.
+  {
+    const auto prefill = fmt.no_thinking_prefill();
+    const auto tokens = fmt.tokenizer().encode(
+        "{\"a\":1}<|end_message|><|message_model|><|content_thinking|>second thoughts<|end_message|>"
+        "<|message_model|><|content_text|>{\"a\":2}<|end_message|><|content_model_end_sampling|>",
+        true);
+    StreamParser p = fmt.parser(prefill, {}, {}, true);
+    std::string streamed_content, streamed_reasoning;
+    int fed = 0;
+    for (int32_t tok : tokens) {
+      if (p.finished()) break;
+      ++fed;
+      for (const Delta& d : p.feed(tok)) {
+        streamed_content += d.content;
+        streamed_reasoning += d.reasoning_content;
+      }
+    }
+    const auto fin = p.finish();
+    c.expect(fin.empty(), "forbid_thinking: finish() emits no trailing deltas");
+    c.expect(p.finished(), "forbid_thinking: finished immediately on thinking token");
+    c.expect(p.error().has_value(), "forbid_thinking: error() is populated");
+    c.expect(!p.finish_reason().has_value(), "forbid_thinking: finish_reason is unset on error");
+    c.expect(fed < static_cast<int>(tokens.size()), "forbid_thinking: stopped before second text block");
+    c.expect(streamed_content == "{\"a\":1}", "forbid_thinking: only pre-violation text streamed");
+    c.expect(streamed_reasoning.empty(), "forbid_thinking: zero reasoning deltas streamed");
+    const Completion r = p.result();
+    const Completion np = fmt.parse(tokens, prefill, {}, {}, true);
+    c.expect(np.content == r.content && np.reasoning_content.empty() && !np.finish_reason.has_value() &&
+                 np.error == r.error,
+             "forbid_thinking: parse() agrees with streaming");
+
+    const Completion allowed = fmt.parse(tokens, prefill, {}, {}, false);
+    c.expect(!allowed.error.has_value() && allowed.finish_reason == "stop", "forbid_thinking=false: normal stop");
+    c.expect(allowed.reasoning_content == "second thoughts", "forbid_thinking=false: reasoning preserved");
+    c.expect(allowed.content == "{\"a\":1}{\"a\":2}", "forbid_thinking=false: existing concatenation preserved");
+  }
+
+  // Mia 0050: rescue stray tool-call blocks when no tools are declared; preserve strict parsing when false.
+  {
+    const auto tokens1 = fmt.tokenizer().encode(
+        "<|message_model|><|content_text|>I'll check.<|end_message|>"
+        "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"ls /tmp\"}}"
+        "<|end_message|><|content_model_end_sampling|>",
+        true);
+    const Completion rescued = fmt.parse(tokens1, {}, {}, {}, false, true);
+    c.expect(rescued.tool_calls.empty() && rescued.finish_reason == "stop", "stray tool call: no tool_calls emitted");
+    c.expect(rescued.content == "I'll check.\n\n```bash\nls /tmp\n```\n",
+             "stray tool call: fenced bash block rescued, got " + test::show(rescued.content));
+    const Completion strict = fmt.parse(tokens1, {}, {}, {}, false, false);
+    c.expect(strict.tool_calls.size() == 1 && strict.tool_calls[0].name == "bash" &&
+                 strict.finish_reason == "tool_calls",
+             "stray tool call disabled: strict tool call preserved");
+
+    const auto tokens2 = fmt.tokenizer().encode(
+        "<|message_model|><|content_text|>Exploring.<|end_message|>"
+        "<|message_model|>apis.a.b(x=1)<|end_message|><|content_model_end_sampling|>",
+        true);
+    const Completion hdr = fmt.parse(tokens2, {}, {}, {}, false, true);
+    c.expect(hdr.tool_calls.empty() && hdr.finish_reason == "stop", "stray header: stop reason");
+    c.expect(hdr.content == "Exploring.\n\n```python\nprint(apis.a.b(x=1))\n```\n",
+             "stray header: bare python call rescued, got " + test::show(hdr.content));
   }
   return c.finish("text_stream");
 }

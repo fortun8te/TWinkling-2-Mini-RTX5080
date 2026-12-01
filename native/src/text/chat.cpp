@@ -5,6 +5,9 @@
 #include "text/unicode.h"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -459,16 +462,18 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
 }
 
 StreamParser ChatFormat::parser(std::span<const int32_t> prefill_ids, std::vector<std::string> stop,
-                                std::function<std::string()> id_factory) const {
-  StreamParser p(data_, std::move(stop), std::move(id_factory));
+                                std::function<std::string()> id_factory, bool forbid_thinking,
+                                bool rescue_stray_tools) const {
+  StreamParser p(data_, std::move(stop), std::move(id_factory), forbid_thinking, rescue_stray_tools);
   for (const int32_t t : prefill_ids) p.feed(t);
   p.num_tokens_ = 0;  // count generated tokens only
   return p;
 }
 
 Completion ChatFormat::parse(std::span<const int32_t> ids, std::span<const int32_t> prefill_ids,
-                             std::vector<std::string> stop, std::function<std::string()> id_factory) const {
-  StreamParser p = parser(prefill_ids, std::move(stop), std::move(id_factory));
+                             std::vector<std::string> stop, std::function<std::string()> id_factory,
+                             bool forbid_thinking, bool rescue_stray_tools) const {
+  StreamParser p = parser(prefill_ids, std::move(stop), std::move(id_factory), forbid_thinking, rescue_stray_tools);
   for (const int32_t t : ids) {
     if (p.finished()) break;
     p.feed(t);
@@ -477,11 +482,264 @@ Completion ChatFormat::parse(std::span<const int32_t> ids, std::span<const int32
   return p.result();
 }
 
+// ---- Stray tool-call rescue (Mia patch 0050, requests with no tools declared) --------------------------------
+
+namespace {
+
+bool ascii_iequals(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
+  }
+  return true;
+}
+
+template <std::size_t N>
+bool among_icase(const std::array<std::string_view, N>& list, std::string_view s) {
+  for (std::string_view x : list)
+    if (ascii_iequals(x, s)) return true;
+  return false;
+}
+
+std::string_view trim_ascii(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
+    s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+    s.remove_suffix(1);
+  return s;
+}
+
+std::string_view trim_end_ascii(std::string_view s) {
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+    s.remove_suffix(1);
+  return s;
+}
+
+std::string_view stray_sep(std::string_view before) {
+  if (before.empty() || before.ends_with("\n\n")) return "";
+  return before.ends_with("\n") ? "\n" : "\n\n";
+}
+
+std::string stray_fenced(std::string_view before, std::string_view lang, std::string_view code) {
+  std::string out;
+  out.append(stray_sep(before));
+  out.append("```").append(lang).append("\n");
+  out.append(trim_end_ascii(code));
+  out.append("\n```\n");
+  return out;
+}
+
+bool stray_has_fence(std::string_view s) {
+  std::size_t from = 0;
+  for (std::size_t at = s.find("```", from); at != std::string_view::npos; at = s.find("```", from)) {
+    std::size_t i = at + 3;
+    while (i < s.size() && (std::isalnum(static_cast<unsigned char>(s[i])) || s[i] == '_' || s[i] == '-' || s[i] == '+'))
+      ++i;
+    if (i < s.size() && s[i] == '\n' && s.find("```", i) != std::string_view::npos) return true;
+    from = at + 3;
+  }
+  return false;
+}
+
+bool stray_is_identifier(std::string_view s) {
+  if (s.empty() || !(std::isalpha(static_cast<unsigned char>(s[0])) || s[0] == '_')) return false;
+  for (char c : s)
+    if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.')) return false;
+  return true;
+}
+
+std::size_t stray_dotted(std::string_view s) {
+  std::size_t i = 0;
+  for (;;) {
+    if (i >= s.size() || !(std::isalpha(static_cast<unsigned char>(s[i])) || s[i] == '_'))
+      return (i > 0 && s[i - 1] == '.') ? i - 1 : i;
+    while (i < s.size() && (std::isalnum(static_cast<unsigned char>(s[i])) || s[i] == '_')) ++i;
+    if (i < s.size() && s[i] == '.')
+      ++i;
+    else
+      return i;
+  }
+}
+
+bool stray_looks_python(std::string_view text) {
+  const std::size_t nl = text.find('\n');
+  const std::string_view first = trim_ascii(nl == std::string_view::npos ? text : text.substr(0, nl));
+  static constexpr std::array<std::string_view, 15> kStarts = {
+      "print(", "import ", "from ", "def ", "class ", "for ", "while ", "if ",
+      "with ",  "try:",    "return ", "async ", "await ", "#", "@"};
+  for (std::string_view p : kStarts)
+    if (first.starts_with(p)) return true;
+  const std::size_t n = stray_dotted(first);
+  if (n == 0 || n >= first.size()) return false;
+  if (first[n] == '(' || first[n] == '[') return true;
+  std::size_t i = n;
+  while (i < first.size() && first[i] == ' ') ++i;
+  if (i + 1 < first.size() && std::string_view("+-*/%|&").find(first[i]) != std::string_view::npos &&
+      first[i + 1] == '=')
+    return true;
+  return i < first.size() && first[i] == '=' && (i + 1 >= first.size() || first[i + 1] != '=');
+}
+
+bool stray_bare_call(std::string_view body) {
+  if (body.find('\n') != std::string_view::npos || body.starts_with("print(")) return false;
+  const std::size_t n = stray_dotted(body);
+  if (n == 0 || n >= body.size() || body[n] != '(' || body.back() != ')') return false;
+  std::size_t depth = 0;
+  for (std::size_t i = n; i < body.size(); ++i) {
+    const char c = body[i];
+    if (c == '\'' || c == '"') {
+      ++i;
+      while (i < body.size() && body[i] != c) i += (body[i] == '\\') ? 2 : 1;
+      if (i >= body.size()) return false;
+      continue;
+    }
+    if (c == '(' || c == '[' || c == '{') ++depth;
+    if (c == ')' || c == ']' || c == '}') {
+      if (depth == 0) return false;
+      --depth;
+      if (depth == 0) return i == body.size() - 1;
+    }
+  }
+  return false;
+}
+
+static constexpr std::array<std::string_view, 7> kCodeKeys = {"code", "python", "script", "source",
+                                                              "command", "cmd", "input"};
+static constexpr std::array<std::string_view, 14> kPythonNames = {
+    "python", "ipython", "py", "code", "code_block", "code_interpreter", "execute_code",
+    "run_code", "run_python", "python_exec", "exec", "execute", "jupyter", "repl"};
+static constexpr std::array<std::string_view, 9> kShellNames = {
+    "bash", "shell", "sh", "zsh", "terminal", "run_shell_command", "shell_command",
+    "run_command", "execute_command"};
+
+std::optional<std::string> stray_string_after(std::string_view s, std::string_view key) {
+  const std::string quoted = "\"" + std::string(key) + "\"";
+  std::size_t from = 0;
+  for (std::size_t at = s.find(quoted, from); at != std::string_view::npos; at = s.find(quoted, from)) {
+    from = at + quoted.size();
+    std::size_t i = from;
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (i >= s.size() || s[i] != ':') continue;
+    ++i;
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    if (i >= s.size() || s[i] != '"') continue;
+    std::size_t j = i + 1;
+    while (j < s.size() && s[j] != '"') j += (s[j] == '\\') ? 2 : 1;
+    if (j >= s.size()) return std::nullopt;
+    try {
+      const Json lit = py::json_loads(s.substr(i, j - i + 1));
+      if (lit.is_string()) return lit.get<std::string>();
+    } catch (const py::JsonDecodeError&) {
+      return std::nullopt;
+    }
+  }
+  return std::nullopt;
+}
+
+struct StrayFound {
+  std::string key;
+  std::string code;
+  std::optional<std::string> lang;
+};
+
+std::string_view stray_language(std::string_view tool, const StrayFound& f) {
+  static constexpr std::array<std::string_view, 3> kPyLang = {"python", "py", "python3"};
+  static constexpr std::array<std::string_view, 4> kShLang = {"bash", "sh", "shell", "zsh"};
+  if (f.lang) {
+    if (among_icase(kPyLang, *f.lang)) return "python";
+    if (among_icase(kShLang, *f.lang)) return "bash";
+  }
+  if (among_icase(kPythonNames, tool)) return "python";
+  const bool shell = among_icase(kShellNames, tool) || f.key == "command" || f.key == "cmd";
+  return (shell && !stray_looks_python(trim_ascii(f.code))) ? "bash" : "python";
+}
+
+std::optional<std::string> stray_rescue_header(std::string_view before, std::string_view text) {
+  std::string_view body = trim_ascii(text);
+  if (const std::size_t nl = body.find('\n'); nl != std::string_view::npos) {
+    if (among_icase(kPythonNames, trim_ascii(body.substr(0, nl)))) {
+      body = trim_ascii(body.substr(nl + 1));
+    }
+  }
+  if (stray_has_fence(body)) return std::nullopt;
+  // Lone closing fence at end
+  std::size_t fence_count = 0, pos = 0;
+  while ((pos = body.find("```", pos)) != std::string_view::npos) {
+    ++fence_count;
+    pos += 3;
+  }
+  if (fence_count == 1 && body.ends_with("```")) body = trim_end_ascii(body.substr(0, body.size() - 3));
+  if (body.empty() || body.find("```") != std::string_view::npos || !stray_looks_python(body)) return std::nullopt;
+  if (stray_bare_call(body)) {
+    const std::string wrapped = "print(" + std::string(body) + ")";
+    return stray_fenced(before, "python", wrapped);
+  }
+  return stray_fenced(before, "python", body);
+}
+
+std::optional<std::string> stray_rescue_call(std::string_view before, std::string_view named,
+                                             std::string_view payload) {
+  if (stray_has_fence(payload)) return std::nullopt;
+  std::string tool(trim_ascii(named));
+  if (!stray_is_identifier(tool)) tool = stray_string_after(payload, "name").value_or("");
+  const bool code_tool = among_icase(kPythonNames, tool) || among_icase(kShellNames, tool);
+
+  std::optional<StrayFound> found;
+  try {
+    const Json doc = py::json_loads(payload);
+    if (doc.is_object()) {
+      const auto it = doc.find("args");
+      if (it != doc.end() && it->is_object()) {
+        std::optional<std::string> lang;
+        if (const auto lit = it->find("language"); lit != it->end() && lit->is_string())
+          lang = lit->get<std::string>();
+        for (std::string_view k : kCodeKeys) {
+          if (const auto kit = it->find(std::string(k)); kit != it->end() && kit->is_string()) {
+            found = StrayFound{std::string(k), kit->get<std::string>(), lang};
+            break;
+          }
+        }
+        if (!found && code_tool && it->size() == 1 && it->begin()->is_string()) {
+          found = StrayFound{"", it->begin()->get<std::string>(), lang};
+        }
+      }
+    }
+  } catch (const py::JsonDecodeError&) {
+  }
+  if (!found) {
+    const auto lang = stray_string_after(payload, "language");
+    for (std::string_view k : kCodeKeys) {
+      if (auto v = stray_string_after(payload, k)) {
+        found = StrayFound{std::string(k), std::move(*v), lang};
+        break;
+      }
+    }
+  }
+  if (found && !trim_ascii(found->code).empty()) {
+    const bool known_key = found->key != "input" && !found->key.empty();
+    if (code_tool || known_key) return stray_fenced(before, stray_language(tool, *found), found->code);
+  }
+  std::string out;
+  out.append(stray_sep(before));
+  if (!tool.empty()) {
+    out.append("(tool call `").append(tool).append("` not run: this request declares no tools)\n");
+  } else {
+    out.append("(tool call not run: this request declares no tools)\n");
+  }
+  out.append(payload).append("\n");
+  return out;
+}
+
+}  // namespace
+
 // ---- StreamParser ---------------------------------------------------------------------------------------------
 
 StreamParser::StreamParser(std::shared_ptr<const detail::FormatData> fmt, std::vector<std::string> stop,
-                           std::function<std::string()> id_factory)
-    : fmt_(std::move(fmt)), new_id_(id_factory ? std::move(id_factory) : std::function<std::string()>(random_call_id)) {
+                           std::function<std::string()> id_factory, bool forbid_thinking, bool rescue_stray_tools)
+    : fmt_(std::move(fmt)),
+      new_id_(id_factory ? std::move(id_factory) : std::function<std::string()>(random_call_id)),
+      forbid_thinking_(forbid_thinking),
+      rescue_stray_tools_(rescue_stray_tools) {
   std::size_t longest = 1;
   bool any = false;
   for (auto& s : stop) {
@@ -495,7 +753,7 @@ StreamParser::StreamParser(std::shared_ptr<const detail::FormatData> fmt, std::v
 }
 
 Completion StreamParser::result() const {
-  return Completion{reasoning_, content_, tool_calls_, finish_reason_};
+  return Completion{reasoning_, content_, tool_calls_, finish_reason_, error_};
 }
 
 std::string StreamParser::decode(std::span<const int32_t> ids) const { return fmt_->tokenizer.decode_lossy(ids); }
@@ -511,6 +769,14 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
     return out;
   }
   if (const auto kind = fmt.content_kind.find(tok); kind != fmt.content_kind.end()) {
+    const auto next_kind = static_cast<Kind>(kind->second);
+    if (next_kind == Kind::Thinking && forbid_thinking_) {
+      header_ids_.clear();
+      header_.clear();
+      end_body(out);
+      error_ = "model entered forbidden thinking channel while enable_thinking is false";
+      return out;
+    }
     if (state_ == State::Body) {
       end_body(out);  // missing <|end_message|>: keep the header, start a new body
     } else if (state_ == State::Header) {
@@ -519,7 +785,7 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
       header_.clear();
     }
     header_ids_.clear();
-    begin_body(static_cast<Kind>(kind->second));
+    begin_body(next_kind);
     return out;
   }
   if (fmt.tokenizer.is_special(tok)) {
@@ -532,7 +798,7 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
       state_ = State::Outside;
     }
     // Other special tokens (content_xml/content_image tags, unused ids) carry no text. A message opened with an
-    // unknown content tag stays in Header state and is discarded at its end.
+    // unknown content tag stays in Header state and is discarded at its end (or rescued if stray code).
     return out;
   }
   if (state_ == State::Header) {
@@ -546,7 +812,7 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
 
 std::vector<Delta> StreamParser::finish() {
   std::vector<Delta> out;
-  if (finish_reason_) return out;
+  if (finish_reason_ || error_) return out;
   if (!(saw_stop_token_ || stopped_by_string_)) end_body(out);
   if (stopped_by_string_) {
     finish_reason_ = "stop";
@@ -591,6 +857,7 @@ std::string StreamParser::detok_flush() {
 void StreamParser::begin_body(Kind kind) {
   state_ = State::Body;
   kind_ = kind;
+  saw_block_ = true;
   if (kind == Kind::ToolJson) {
     tool_ = ToolState{};
     tool_->index = static_cast<int>(tool_calls_.size());
@@ -599,9 +866,26 @@ void StreamParser::begin_body(Kind kind) {
   }
 }
 
+void StreamParser::close_header(std::vector<Delta>& out) {
+  if (rescue_stray_tools_ && saw_block_ && !header_ids_.empty()) {
+    const std::string raw = decode(header_ids_);
+    if (auto rescued = stray_rescue_header(content_, raw)) {
+      ++stray_rescued_;
+      this->text(*rescued, out);
+      if (!stopped_by_string_ && !hold_.empty()) {
+        emit_content(hold_, out);
+        hold_.clear();
+      }
+    }
+  }
+  header_ids_.clear();
+  saw_block_ = true;
+  state_ = State::Outside;
+}
+
 void StreamParser::end_body(std::vector<Delta>& out) {
   if (state_ != State::Body) {
-    if (state_ == State::Header) state_ = State::Outside;
+    if (state_ == State::Header) close_header(out);
     return;
   }
   const std::string tail = detok_flush();
@@ -612,6 +896,10 @@ void StreamParser::end_body(std::vector<Delta>& out) {
     hold_.clear();
   } else if (kind_ == Kind::ToolJson && tool_) {
     close_tool(out);
+    if (!stopped_by_string_ && !hold_.empty()) {
+      emit_content(hold_, out);
+      hold_.clear();
+    }
   }
   state_ = State::Outside;
   kind_ = Kind::None;
@@ -669,6 +957,7 @@ void StreamParser::tool_args(const ToolState& t, const std::string& args, std::v
 void StreamParser::tool_text(const std::string& text, std::vector<Delta>& out) {
   ToolState& t = *tool_;
   t.body += text;
+  if (rescue_stray_tools_) return;  // buffered until close_tool() rescues into content
   if (!t.args_start) {
     const auto m = match_tool_prefix(t.body);
     if (!m) return;
@@ -695,6 +984,15 @@ void StreamParser::tool_text(const std::string& text, std::vector<Delta>& out) {
 void StreamParser::close_tool(std::vector<Delta>& out) {
   ToolState t = std::move(*tool_);
   tool_.reset();
+  if (rescue_stray_tools_) {
+    if (auto rescued = stray_rescue_call(content_, t.header, t.body)) {
+      ++stray_rescued_;
+      this->text(*rescued, out);
+    } else {
+      this->text(t.body, out);
+    }
+    return;
+  }
   if (t.args_start) {
     const std::string cand = args_candidate(std::string_view(t.body).substr(*t.args_start));
     if (cand.size() > t.emitted.size() && cand.starts_with(t.emitted)) {

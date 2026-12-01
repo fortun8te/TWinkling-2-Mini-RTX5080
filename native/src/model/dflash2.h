@@ -25,6 +25,7 @@ int batch_dflash2_max_ctx(int fallback, TpRuntime* tp, cudaStream_t stream);
 class DFlash2 {
  public:
   static constexpr int block = 8;
+  static constexpr int window = 2048;
   static constexpr int mask_token = 200056;
   DFlash2(const std::filesystem::path& checkpoint, cudaStream_t stream, bool nvfp4,
           TpRuntime* tp = nullptr, int tp_size = 1, int tp_rank = 0);
@@ -48,7 +49,7 @@ class DFlash2 {
   void save_checkpoint(void* dst);
   void adopt_checkpoint(int len);
   void restore_checkpoint(const void* src, int len);
-  void commit(const __nv_bfloat16* taps, int n, int start, bool decode = false);
+  void commit(const __nv_bfloat16* taps, int n, int start, bool decode = false, int prompt_end = -1);
   const __nv_bfloat16* forward(const __nv_bfloat16* embeddings);
   const int* select(const int* candidates, const float* unary, const int* anchor);
 

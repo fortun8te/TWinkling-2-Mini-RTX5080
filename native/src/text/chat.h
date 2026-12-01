@@ -84,7 +84,8 @@ struct ToolCall {
 struct Completion {
   std::string reasoning_content, content;
   std::vector<ToolCall> tool_calls;
-  std::optional<std::string> finish_reason;  // "stop" | "length" | "tool_calls"; nullopt while unfinished
+  std::optional<std::string> finish_reason;  // "stop" | "length" | "tool_calls"; nullopt while unfinished or errored
+  std::optional<std::string> error;          // non-nullopt on protocol violation (e.g. forbidden channel)
 };
 
 // Coalesce adjacent events of the same kind (same tool call for argument deltas): chat.merge_deltas.
@@ -104,11 +105,15 @@ class StreamParser {
  public:
   std::vector<Delta> feed(int32_t token);
   std::vector<Delta> finish();  // end of generation: flush pending text/tool calls and fix finish_reason
-  // True once no further tokens can change the output (stop token, stop string, or finish()).
-  bool finished() const noexcept { return saw_stop_token_ || stopped_by_string_ || finish_reason_.has_value(); }
+  // True once no further tokens can change the output (stop token, stop string, protocol error, or finish()).
+  bool finished() const noexcept {
+    return saw_stop_token_ || stopped_by_string_ || error_.has_value() || finish_reason_.has_value();
+  }
   Completion result() const;
   int num_tokens() const noexcept { return num_tokens_; }  // generated tokens (prefill excluded)
+  int stray_rescued() const noexcept { return stray_rescued_; }
   const std::optional<std::string>& finish_reason() const noexcept { return finish_reason_; }
+  const std::optional<std::string>& error() const noexcept { return error_; }
 
  private:
   friend class ChatFormat;
@@ -127,7 +132,8 @@ class StreamParser {
   };
 
   StreamParser(std::shared_ptr<const detail::FormatData> fmt, std::vector<std::string> stop,
-               std::function<std::string()> id_factory);
+               std::function<std::string()> id_factory, bool forbid_thinking = false,
+               bool rescue_stray_tools = false);
   std::string decode(std::span<const int32_t> ids) const;
   std::string detok_push(int32_t token);
   std::string detok_flush();
@@ -139,6 +145,7 @@ class StreamParser {
   void announce(ToolState& t, std::vector<Delta>& out);
   void tool_args(const ToolState& t, const std::string& args, std::vector<Delta>& out);
   void tool_text(const std::string& text, std::vector<Delta>& out);
+  void close_header(std::vector<Delta>& out);
   void close_tool(std::vector<Delta>& out);
 
   std::shared_ptr<const detail::FormatData> fmt_;
@@ -155,9 +162,14 @@ class StreamParser {
   std::string reasoning_, content_;
   std::vector<ToolCall> tool_calls_;
   int num_tokens_ = 0;
+  int stray_rescued_ = 0;
+  bool forbid_thinking_ = false;
+  bool rescue_stray_tools_ = false;
+  bool saw_block_ = false;
   bool saw_stop_token_ = false;  // an end-of-turn / foreign-role token was generated
   bool stopped_by_string_ = false;
   std::optional<std::string> finish_reason_;
+  std::optional<std::string> error_;
 };
 
 // Tokenizer-bound renderer and parser factory. Immutable after load except for the render cache (below); all
@@ -174,11 +186,15 @@ class ChatFormat {
   // Forget the cached renders (shared by copies of this ChatFormat): the next render tokenises from scratch.
   void clear_render_cache() const;
   // Parser primed with the prompt's prefill ids. id_factory makes tool-call ids (default "call_" + 24 hex).
+  // When forbid_thinking is true, entering <|content_thinking|> sets error() and finishes the stream.
+  // When rescue_stray_tools is true (no tools declared on request), stray tool-call blocks are rescued into content.
   StreamParser parser(std::span<const int32_t> prefill_ids, std::vector<std::string> stop = {},
-                      std::function<std::string()> id_factory = {}) const;
+                      std::function<std::string()> id_factory = {}, bool forbid_thinking = false,
+                      bool rescue_stray_tools = false) const;
   // Non-streaming parse of a whole (possibly truncated) generation (ChatFormat.parse).
   Completion parse(std::span<const int32_t> ids, std::span<const int32_t> prefill_ids = {},
-                   std::vector<std::string> stop = {}, std::function<std::string()> id_factory = {}) const;
+                   std::vector<std::string> stop = {}, std::function<std::string()> id_factory = {},
+                   bool forbid_thinking = false, bool rescue_stray_tools = false) const;
   // End-of-turn ids the generator stops at (end sampling, endoftext, user/system/tool message), ascending.
   std::vector<int32_t> stop_ids() const;
   // <|message_model|><|content_text|>: appended to the prompt when thinking is disabled.

@@ -47,6 +47,7 @@ class Job {
   void cancel() { cancel_.store(true, std::memory_order_release); }
   bool cancelled() const { return cancel_.load(std::memory_order_acquire); }
   std::optional<Clock::time_point> t_start() const;
+  std::optional<model::GenerateStats> stats() const;
 
   // Waits up to `timeout` for output, then returns everything available (empty on timeout).
   JobBatch take(Clock::duration timeout);
@@ -54,23 +55,37 @@ class Job {
  private:
   friend class Scheduler;
   void started();
+  void set_stats(const model::GenerateStats& st);
   void push(const std::vector<int32_t>& tokens);
   void fail(std::string message);
   void finish();
 
   std::atomic<bool> cancel_{false};
+  std::atomic<bool> withdrawn_{false};  // the client left (Scheduler::withdraw)
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::deque<int32_t> tokens_;
   std::optional<std::string> failure_;
   bool end_ = false;
   std::optional<Clock::time_point> t_start_;
+  std::optional<model::GenerateStats> stats_;
 };
 
 struct SchedulerStats {
   int waiting = 0;
   bool running = false;
   int max_queue = 0;
+};
+
+// Totals since start-up for GET /metrics. Generated tokens move live (each batch the generator emits); the
+// prompt and reuse totals when the prefill starts, prefilled tokens per chunk; the rest when it ends.
+struct SchedulerCounters {
+  std::atomic<std::uint64_t> prompt_tokens{0}, reused_tokens{0}, prefilled_tokens{0}, generation_tokens{0};
+  std::atomic<std::uint64_t> spec_rounds{0}, spec_drafted{0}, spec_accepted{0};
+  std::atomic<std::uint64_t> image_tokens{0}, images_encoded{0}, image_cache_hits{0};
+  std::atomic<std::uint64_t> completed{0}, cancelled{0}, failed{0}, rejected{0};
+  std::atomic<std::uint64_t> ttft_count{0}, ttft_micros{0};
+  std::atomic<std::uint64_t> prefill_micros{0}, decode_micros{0};
 };
 
 class Scheduler {
@@ -85,12 +100,14 @@ class Scheduler {
   // Cancels the job and drops it from the waiting list if it has not started.
   void withdraw(const std::shared_ptr<Job>& job);
   SchedulerStats stats() const;
+  const SchedulerCounters& counters() const { return counters_; }
   // Fails waiting jobs ("server shutting down"), cancels the running one and joins the worker.
   void close();
 
  private:
   void loop();
   void run(Job& job);
+  void count_prompt(const model::GenerateStats& st);
 
   model::Generator& generator_;
   const std::vector<int32_t> stop_list_;
@@ -101,6 +118,8 @@ class Scheduler {
   std::deque<std::shared_ptr<Job>> waiting_;
   std::shared_ptr<Job> active_;
   bool closed_ = false;
+  SchedulerCounters counters_;
+  bool prefill_counted_ = false;  // on_prefill_start ran for the running job (worker thread only)
   std::thread thread_;
 };
 
