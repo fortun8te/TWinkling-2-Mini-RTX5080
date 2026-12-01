@@ -20,6 +20,32 @@ TWinkling is a fork of [ingine](https://github.com/satellitedown/inkling-2-mini-
 
 Same fixtures, seeds and flags in every column. Decode is streamed tok/s on a real coding task with the prompt already in context (recall reaches 315 / 193 / 123 tok/s, tool 380 / 208 / 146 tok/s). First token is a cold prefill of the whole prompt. "Start" is TWinkling `2739a8e`. Every "now" run kept >= 460 MiB free VRAM on WDDM and matched or beat quality: 4/4 at 16K (ALL-128, zero spill), 3/4 at 128K (recall/tool/decode pass; start build scored 2/4 on the same 1536-token fixture), 4/4 code, tool, recall and decode at 256K. [Data and method](benchmarks/rtx5080/long-context/results.json)
 
+## v2 (1 Dec 2026): prefill, a second lane, power modes
+
+Same PC and session, old build (p3, 27 Nov) against v2, 256K recipe with vision:
+
+| | p3 | v2 | Change |
+| --- | ---: | ---: | ---: |
+| Prefill, 16K | 7,196 tok/s | **8,156 tok/s** | +13% |
+| Prefill, 64K | 6,389 tok/s | **7,288 tok/s** | +14% |
+| Prefill, 128K | 5,455 tok/s | **6,211 tok/s** | +14% |
+| First token, 128K | 23.9 s | **20.9 s** | −13% |
+| Short chat during a 48K prefill, first token | 7.9 s | **0.7 s** | −91% |
+| Decode, same six prompts | 141 tok/s | 144 tok/s | within noise |
+
+The second lane is `--short-slot-ctx 8192` (or `INGINE_SHORT_SLOT_CTX`): a bounded 8K slot that takes short requests at prefill chunk boundaries. v2 maps `enable_thinking=false` to `reasoning_effort=none`, which changes the prompt by two tokens; pin the effort when comparing decode across builds.
+
+Decode against GPU clock (core cap set with `nvidia-smi -lgc`, 250 W limit, board power sampled every 100 ms). The card never reaches 250 W, so raising the watt limit changes nothing:
+
+| Clock cap | Decode | GPU power | Tokens per joule | 39K prefill |
+| --- | ---: | ---: | ---: | ---: |
+| 1,800 MHz | 158 tok/s | 101 W | 1.16 | 5.7 s |
+| **2,100 MHz** | **173 tok/s** | **108 W** | **1.18** | 5.2 s |
+| 2,400 MHz | 181 tok/s | 123 W | 1.08 | 4.9 s |
+| none | 186 tok/s | 147 W | 0.93 | 4.6 s |
+
+Copy-heavy code edit (rename a parameter across a 40-function module, 1,500 tokens out): DSpark accepts 6.9 of 7 drafts per round, 231 tok/s sampled. `--suffix-draft` lowers it to 207 tok/s, so it stays off. A follow-up turn on a 36K-token conversation reuses the whole prefix (35,844 tokens) and answers in 0.46 s. Concurrent decode is still serial: 2-4 simultaneous chats share about 155-173 tok/s.
+
 ## Decode
 
 ![Decode tok/s at 16K, 128K and 256K for the start build, Phase 1 and now](benchmarks/rtx5080/long-context/decode.svg)
@@ -105,6 +131,8 @@ Every lever below was built, checked against an FP64 or reference oracle, and A/
 | FP8 sliding-window ring caches | Reclaims ~80 MiB, but raises KL 0.0083 → 0.0105 (top-1 95.2% → 94.5%); kept opt-in | `INGINE_RING_FP8=1` |
 | Split-K ring attention | Passes the oracle, time-neutral per decode round | `INGINE_RING_SPLITK=1` |
 | 8-CTA cluster gates, DSpark thresholds 0.7/0.9 | No gain or within noise | n/a |
+| Suffix (copy) drafting | 231 → 207 tok/s on a copy-heavy edit; DSpark already near 7/7 | `--suffix-draft` |
+| cp.async draft attention | 13.87 vs 13.73 ms per round, removed | n/a |
 
 ## Earlier 64K benchmarks
 
