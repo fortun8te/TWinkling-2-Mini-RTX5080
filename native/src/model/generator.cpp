@@ -156,7 +156,9 @@ class EngineGenerator final : public Generator {
     return drafter_ && !widths.empty() ? *std::max_element(widths.begin(), widths.end()) - 1 : 0;
   }
   int short_slot_ctx() const override { return rt_.short_slot_ctx(); }
-  int read_yield_chunk() const override { return std::clamp(options_.read_yield_chunk, 16, options_.prefill_chunk); }
+  int read_yield_chunk() const override {
+    return std::clamp(options_.read_yield_chunk, std::min(16, options_.prefill_chunk), options_.prefill_chunk);
+  }
   int read_yield_share() const override { return std::clamp(options_.read_yield_share, 1, 90); }
 
  private:
@@ -193,9 +195,20 @@ class EngineGenerator final : public Generator {
     // the vision tower's weights are resident: loaded before short-slot, extra lend and park budgets are measured
     if (options.vision) vision_ = std::make_unique<VisionEncoder>(options.model_dir, rt_.stream());
     CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+    const std::size_t unmapped_elastic_kv = [&] {
+      if (!rt_.state().elastic()) return std::size_t{0};
+      std::size_t sum = 0;
+      for (int i = 0; i < NUM_FULL_VISITS; ++i) {
+        sum += rt_.state().elastic_k[i].unmapped_bytes();
+        sum += rt_.state().elastic_v[i].unmapped_bytes();
+      }
+      return sum;
+    }();
     const std::size_t safety_reserve = [&] {
       const char* res_env = std::getenv("INGINE_LEND_RESERVE_MIB");
-      return (res_env ? std::size_t(std::max(0, std::atoi(res_env))) : std::size_t(vision_ ? 512 : 256)) << 20;
+      const std::size_t base =
+          (res_env ? std::size_t(std::max(0, std::atoi(res_env))) : std::size_t(vision_ ? 704 : 256)) << 20;
+      return base + unmapped_elastic_kv;
     }();
     if (options.short_slot_ctx > 0) {
       const int req_ctx = std::min(options.short_slot_ctx, options.max_ctx);
@@ -377,7 +390,8 @@ class EngineGenerator final : public Generator {
     };
     try {
       if (!s.prefill_done) {
-        const int chunk = std::clamp(max_prefill_chunk, 16, options_.prefill_chunk);
+        const int chunk =
+            std::clamp(max_prefill_chunk, std::min(16, options_.prefill_chunk), options_.prefill_chunk);
         const int T = std::min(chunk, n - s.prefill_pos);
         rt_.vacate_prefill_lend();
         prefiller_.sync_transfer_after_stream(stream);

@@ -55,6 +55,8 @@ class GrowableBuffer {
 
   void* data() const noexcept { return reinterpret_cast<void*>(va_); }
   std::size_t mapped_bytes() const noexcept { return mapped_; }
+  std::size_t capacity_bytes() const noexcept { return capacity_; }
+  std::size_t unmapped_bytes() const noexcept { return capacity_ > mapped_ ? capacity_ - mapped_ : 0; }
   void grow(std::size_t bytes);
   // Undo a growth to a previous mapped_bytes() value. No kernel may still use removed pages.
   void rollback(std::size_t previous) noexcept;

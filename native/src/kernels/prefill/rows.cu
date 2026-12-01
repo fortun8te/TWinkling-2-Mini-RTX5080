@@ -408,6 +408,8 @@ __global__ void __launch_bounds__(GI_T) msg_mix_coef_kernel(const __grid_constan
     }
 #pragma unroll
     for (int i = 0; i < N; ++i) tot[i] = __shfl_sync(0xffffffffu, s, i);
+    // Ensure every warp has finished reading red[] before any warp starts the next reduction.
+    __syncthreads();
   };
 
   float4 s0[GI_V], nw[GI_V];

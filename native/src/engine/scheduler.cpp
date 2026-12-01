@@ -109,7 +109,7 @@ Scheduler::Scheduler(model::Generator& generator, std::vector<int32_t> stop_ids,
       stop_ids_(stop_list_.begin(), stop_list_.end()),
       max_queue_(max_queue),
       short_slot_ctx_(std::max(0, generator.short_slot_ctx())),
-      yield_chunk_(std::max(16, generator.read_yield_chunk())),
+      yield_chunk_(std::max(1, generator.read_yield_chunk())),
       yield_share_(std::clamp(generator.read_yield_share(), 1, 90)) {
   generator_.on_prefill_start = [this](int reused, int prompt) {
     prefill_counted_ = true;
@@ -183,6 +183,11 @@ void Scheduler::close() {
   }
   cv_.notify_all();
   if (thread_.joinable()) thread_.join();
+  generator_.on_prefill_start = nullptr;
+  generator_.on_prefill_chunk = nullptr;
+  generator_.is_prefill_cancelled = nullptr;
+  generator_.should_yield_prefill = nullptr;
+  generator_.on_prefill_yield = nullptr;
 }
 
 bool Scheduler::is_short_eligible(const Job& job) const {
