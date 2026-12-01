@@ -6,9 +6,34 @@ TWinkling is a fork of [ingine](https://github.com/satellitedown/inkling-2-mini-
 
 ![TWinkling: Inkling 2 Mini on one RTX 5080](benchmarks/rtx5080/long-context/cover.png)
 
-![Start of tuning vs now on the RTX 5080: decode up to 2.4x, first token up to 3.7x faster, load 2.8x faster](benchmarks/rtx5080/long-context/summary.svg)
+## v4 (1 Dec 2026)
 
-| RTX 5080 · 250 W | Start | Now | Change |
+Release `8df9eaf` was verified on one RTX 5080 at 250 W in Quiet mode with 256K context, on-demand vision, four batch slots and an 8 GiB prefix cache.
+
+| Workload | v4 | Phase 3 comparison |
+| --- | ---: | --- |
+| Single-chat decode, median | **181.7 tok/s** | 137.7 tok/s (+32%) |
+| Four-way batched decode | **251.9 tok/s aggregate** | |
+| Four-way max time to first token | **548 ms** | |
+| Cold prefill, 15.6K prompt | **10,675 tok/s** | +48% |
+
+Separate v4 benchmark peaks reached 257.4 tok/s for one chat, 280.0 tok/s aggregate for four chats and 1.64 generated tok/J.
+
+![Phase 3 and v4 single-chat decode medians and v4 four-chat aggregate](benchmarks/rtx5080/v4-decode.png)
+
+- `--prefix-cache-mb 8192` stores shared-prefix snapshots in host RAM. For a 15.6K prompt, a warm hit cut time to first token from 1,464 ms to 498 ms (2.9× faster). The parity check took 7.41 s with caching, down from 18.99 s (2.56× faster), with 3/3 bit-identical outputs.
+- The on-demand vision tower keeps 610 MiB of weights in host RAM and maps the GPU range during encoding. Image encoding took 360 ms cold and 174 ms on repeat. Between encodes, the freed VRAM held 596 additional tiered experts and 138 lent experts in the verified run.
+- 8 MiB `TieredBuffer` chunks and single-call tail access cut WSL2 expert tier promotion from 1.08 s to 0.37 s and range setup from 4.00 s to 3.12 s.
+
+![v4 time to first token on a 15.6K prompt, cold and with a warm shared prefix](benchmarks/rtx5080/v4-prefix.png)
+
+[Recorded measurements](benchmarks/rtx5080/measurements.json). Regenerate the PNGs with `python3 benchmarks/rtx5080/plot.py`.
+
+## Phase 3 long-context results
+
+![Start of tuning vs Phase 3 on the RTX 5080: decode up to 2.4x, first token up to 3.7x faster, load 2.8x faster](benchmarks/rtx5080/long-context/summary.svg)
+
+| RTX 5080 · 250 W | Start | Phase 3 | Change |
 | --- | ---: | ---: | ---: |
 | Decode, 16K prompt | 139 tok/s | **294 tok/s** | **+112%** |
 | Decode, 128K prompt | 85 tok/s | **208 tok/s** | **+145%** |
@@ -18,7 +43,7 @@ TWinkling is a fork of [ingine](https://github.com/satellitedown/inkling-2-mini-
 | First token, 256K | 182.5 s | **60.7 s** | **−67%** |
 | Load to ready | 12.3 s | **3.9 s** | **−68%** |
 
-Same fixtures, seeds and flags in every column. Decode is streamed tok/s on a real coding task with the prompt already in context (recall reaches 315 / 193 / 123 tok/s, tool 380 / 208 / 146 tok/s). First token is a cold prefill of the whole prompt. "Start" is TWinkling `2739a8e`. Every "now" run kept >= 460 MiB free VRAM on WDDM and matched or beat quality: 4/4 at 16K (ALL-128, zero spill), 3/4 at 128K (recall/tool/decode pass; start build scored 2/4 on the same 1536-token fixture), 4/4 code, tool, recall and decode at 256K. [Data and method](benchmarks/rtx5080/long-context/results.json)
+Same fixtures, seeds and flags in every column. Decode is streamed tok/s on a real coding task with the prompt already in context (recall reaches 315 / 193 / 123 tok/s, tool 380 / 208 / 146 tok/s). First token is a cold prefill of the whole prompt. "Start" is TWinkling `2739a8e`. Every Phase 3 run kept >= 460 MiB free VRAM on WDDM and matched or beat quality: 4/4 at 16K (ALL-128, zero spill), 3/4 at 128K (recall/tool/decode pass; start build scored 2/4 on the same 1536-token fixture), 4/4 code, tool, recall and decode at 256K. [Data and method](benchmarks/rtx5080/long-context/results.json)
 
 ## v3 (1 Dec 2026): several chats decoded together
 
@@ -66,7 +91,7 @@ Copy-heavy code edit (rename a parameter across a 40-function module, 1,500 toke
 
 ## Decode
 
-![Decode tok/s at 16K, 128K and 256K for the start build, Phase 1 and now](benchmarks/rtx5080/long-context/decode.svg)
+![Decode tok/s at 16K, 128K and 256K for the start build, Phase 1 and Phase 3](benchmarks/rtx5080/long-context/decode.svg)
 
 Decode more than doubled at every depth. Most of it came in Phase 1: split-K attention that works without 16-CTA clusters (the 5080's GPCs hold 12 SMs), lossless VRAM reclaim so more experts fit on the card, and K4/V4 global KV so long contexts leave room for weights. Phase 2 left decode unchanged within noise (318 vs 290 tok/s at 16K spans the run-to-run spread).
 
@@ -102,7 +127,7 @@ Setup builds the SM120a server, verifies the model download and converts layers 
 | `128k` | 128K | 2,770 hot + 139 arena-lent = 2,909/3,072 decode | 4-bit K and V | large repos and documents |
 | `256k` | 256K | 2,501 hot + 139 arena-lent = 2,640/3,072 decode | 4-bit K and V | whole codebases |
 
-The `32k`, `128k` and `256k` profiles are the exact recipes measured above. Every profile keeps all experts and the original model behaviour; placement only decides which experts live in VRAM.
+The `32k`, `128k` and `256k` profiles are the recipes used for the long-context tests. Every profile keeps all experts and the original model behaviour; placement only decides which experts live in VRAM.
 
 ### Known limits
 
@@ -113,13 +138,13 @@ The `32k`, `128k` and `256k` profiles are the exact recipes measured above. Ever
 
 ### Images
 
-TWinkling is text-only by default, which keeps 0.6 GB of VRAM for experts. Set `TWINKLING_VISION=1` to load the image tower:
+TWinkling is text-only by default. Enable vision and the 8 GiB shared-prefix cache with
 
 ```bash
-TWINKLING_VISION=1 TWINKLING_PROFILE=256k bash scripts/rtx5080/serve-5080.sh
+TWINKLING_VISION=1 TWINKLING_PREFIX_CACHE_MIB=8192 TWINKLING_PROFILE=256k bash scripts/rtx5080/serve-5080.sh
 ```
 
-At 256K this uses a 9.6 GiB expert plan so the card keeps about 730 MiB free. Measured on the RTX 5080 at 250 W, decode is about 12% slower than text-only; image answers were correct in our check.
+The launcher selects the 256K vision expert plan. Set `INGINE_VISION_ON_DEMAND=0` to keep the tower resident.
 
 ```bash
 curl --fail http://127.0.0.1:18298/v1/chat/completions \
@@ -127,7 +152,7 @@ curl --fail http://127.0.0.1:18298/v1/chat/completions \
   -d '{"model":"inkling-2-mini-abliterated","messages":[{"role":"user","content":"Reply with the number after 6."}],"max_tokens":32}'
 ```
 
-The server speaks the OpenAI API, binds to loopback and serves one generation at a time, queueing the rest. `TWINKLING_PORT`, `TWINKLING_MODEL_DIR`, `TWINKLING_CONTEXT`, `TWINKLING_PREFILL_CHUNK`, `TWINKLING_KV=fp8|v4|k4` and `TWINKLING_PARK_HOST_MIB` override the profile. Keep a conversation's prefix identical and append new turns to reuse its prefill checkpoint.
+The server speaks the OpenAI API, binds to loopback and can batch concurrent chats with `--batch-slots`. `TWINKLING_PORT`, `TWINKLING_MODEL_DIR`, `TWINKLING_CONTEXT`, `TWINKLING_PREFILL_CHUNK`, `TWINKLING_KV=fp8|v4|k4` and `TWINKLING_PARK_HOST_MIB` override the profile. Keep a conversation's prefix identical and append new turns to reuse its prefill checkpoint.
 
 ## What's inside
 
