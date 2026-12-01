@@ -7,6 +7,8 @@
 // order). Invalid arguments throw std::invalid_argument.
 #pragma once
 
+#include "kernels/common/riders.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -41,8 +43,9 @@ void proj(const __nv_bfloat16* xin, int M, Matrix w, const int* segments, int ns
 // proj_conv: attention output projection (w [H, 3072]) + post-attention conv with state update.
 // x bf16 [M, 3072]; conv_w fp32 [H, 4]; conv_state fp32 [3, H]; out fp32 [M, H]; conv_hist fp32 [M, H]
 // (BF16-rounded conv inputs, for speculative rollback) or nullptr.
+// Batched decode: rows [riders.split, M) are single rows of other sequences continuing riders.state[i].
 void proj_conv(const __nv_bfloat16* x, int M, Matrix w, const float* conv_w, float* conv_state, float* out,
-               float* conv_hist, bool pdl, cudaStream_t stream);
+               float* conv_hist, bool pdl, cudaStream_t stream, const RiderConv& riders = {});
 
 // head: out[m, v] = 30 tanh(bf16(w_v . x[m]) / 30), x bf16 [M, H], out fp32 [M, V], V = w.rows.
 void head(const __nv_bfloat16* x, int M, Matrix w, float* out, bool pdl, cudaStream_t stream);

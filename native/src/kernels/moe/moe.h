@@ -5,6 +5,8 @@
 // std::invalid_argument.
 #pragma once
 
+#include "kernels/common/riders.h"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -38,10 +40,11 @@ void moe_up(const __nv_bfloat16* x, int M, const int* idx, const void* w13, cons
 // wts fp32 [M, 8], w2 [128, H, I(/2)] + scales [128, H, I/16 | I/32] (+ factor), conv_w fp32 [H, 4],
 // conv_state fp32 [3, H], out fp32 [M, H], conv_hist fp32 [M, H] (BF16-rounded conv inputs) or null.
 // pdl: valid only right after moe_up (idx is read before the PDL wait).
+// Batched decode: rows [riders.split, M) are single rows of other sequences continuing riders.state[i].
 void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts, const void* w2,
               const void* w2_scale, const float* w2_factor, Format fmt, const float* conv_w, float* conv_state,
               float* out, float* conv_hist, bool pdl, cudaStream_t stream, int scale_base = -1,
-              const ExpertLend* lend = nullptr, const int* lend_active = nullptr);
+              const ExpertLend* lend = nullptr, const int* lend_active = nullptr, const RiderConv& riders = {});
 
 // dequant_experts: decode experts[0..n) (int32 device) of one weight ([128, rows, cols] in checkpoint
 // encoding: NVFP4 codes u8 [128, rows, cols/2] + e4m3 scales [128, rows, cols/16] + factor fp32 [128];

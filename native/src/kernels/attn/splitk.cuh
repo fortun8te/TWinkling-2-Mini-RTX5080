@@ -147,10 +147,11 @@ __device__ __forceinline__ void mma_f16(float (&d)[4], const uint32_t (&a)[4], c
 }
 
 // ------------------------------------------------------------------------- Kernel 1: Prep + KV store
-template <int M, bool K4, bool V4>
+template <int MT, bool K4, bool V4>
 __global__ void splitk_prep_kernel(const Params p) {
+    constexpr int M = MT == 9 ? 1 : MT;  // MT 9: one row on the tensor-core path
     constexpr int ROWS = GQA * M;
-    constexpr int NRP = M > 1 ? (ROWS + 7) / 8 * 8 : 0;
+    constexpr int NRP = MT > 1 ? (ROWS + 7) / 8 * 8 : 0;
     const int g = blockIdx.x;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, half = lane >> 4, c = lane & 15;
     const int p0 = int(*p.pos);
@@ -163,7 +164,7 @@ __global__ void splitk_prep_kernel(const Params p) {
     };
 
     // ---- Q and REL post-processing -> workspace (hot in L2)
-    if constexpr (M == 1) {
+    if constexpr (MT == 1) {
         float* q_out = reinterpret_cast<float*>(p.qb) + size_t(g) * GQA * D;
         float* r_out = p.reld + size_t(g) * GQA * DREL;
         if (warp < 2 * GQA) {
@@ -279,7 +280,7 @@ __global__ void splitk_prep_kernel(const Params p) {
 }
 
 // ------------------------------------------------------------------------- Kernel 2: Split-K Main Loop
-// M == 1: register-streaming path, zero dynamic shared memory -> maximum occupancy on all 84 SMs.
+// MT == 1: register-streaming path, zero dynamic shared memory -> maximum occupancy on all 84 SMs.
 template <bool K4, bool V4>
 __global__ void __launch_bounds__(NT, 2) splitk_main_m1_kernel(const Params p) {
     const int rank = blockIdx.x, g = blockIdx.y;
@@ -469,9 +470,10 @@ __global__ void __launch_bounds__(NT, 2) splitk_main_m1_kernel(const Params p) {
     }
 }
 
-// Compact dynamic shared memory layout for M > 1 Split-K (<44 KiB for V4 and K4/V4 -> 2 blocks/SM on RTX 5080!).
-template <int M, bool K4, bool V4>
+// Compact dynamic shared memory layout for MT > 1 Split-K (<44 KiB for V4 and K4/V4 -> 2 blocks/SM on RTX 5080!).
+template <int MT, bool K4, bool V4>
 struct MainSmem {
+    static constexpr int M = MT == 9 ? 1 : MT;
     static constexpr int ROWS = GQA * M;
     static constexpr int NRP = (ROWS + 7) / 8 * 8;
     static constexpr int KT = 32;
@@ -493,9 +495,10 @@ struct MainSmem {
     static constexpr size_t BYTES = size_t(END) * 4;
 };
 
-template <int M, bool K4, bool V4>
+template <int MT, bool K4, bool V4>
 __global__ void __launch_bounds__(NT, 2) splitk_main_tc_kernel(const Params p) {
-    using L = MainSmem<M, K4, V4>;
+    using L = MainSmem<MT, K4, V4>;
+    constexpr int M = L::M;
     constexpr int ROWS = L::ROWS, NRP = L::NRP, NTN = NRP / 8, KT = L::KT, KM = KT / 16;
     constexpr int NRAW = L::NRAW, RAWB = L::RAW_TILE_BYTES, PSTRIDE = L::PSTRIDE;
 
@@ -813,8 +816,9 @@ __global__ void __launch_bounds__(NT, 2) splitk_main_tc_kernel(const Params p) {
 }
 
 // ------------------------------------------------------------------------- Kernel 3: Reduce NS partials
-template <int M>
+template <int MT>
 __global__ void splitk_reduce_kernel(const Params p) {
+    constexpr int M = MT == 9 ? 1 : MT;
     constexpr int ROWS = GQA * M;
     const int g = blockIdx.x, m = blockIdx.y;
     const int dim = threadIdx.x;  // 0..127
@@ -847,22 +851,23 @@ __global__ void splitk_reduce_kernel(const Params p) {
     }
 }
 
-template <int M, bool K4, bool V4>
+template <int MT, bool K4, bool V4>
 void launch_m(const Params& p, cudaStream_t stream) {
-    splitk_prep_kernel<M, K4, V4><<<dim3(HKV), dim3(NT), 0, stream>>>(p);
-    if constexpr (M == 1) {
+    constexpr int M = MT == 9 ? 1 : MT;
+    splitk_prep_kernel<MT, K4, V4><<<dim3(HKV), dim3(NT), 0, stream>>>(p);
+    if constexpr (MT == 1) {
         splitk_main_m1_kernel<K4, V4><<<dim3(NS, HKV), dim3(NT), 0, stream>>>(p);
     } else {
         static const bool init = [] {
-            CUDA_CHECK(cudaFuncSetAttribute(splitk_main_tc_kernel<M, K4, V4>,
+            CUDA_CHECK(cudaFuncSetAttribute(splitk_main_tc_kernel<MT, K4, V4>,
                                             cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            int(MainSmem<M, K4, V4>::BYTES)));
+                                            int(MainSmem<MT, K4, V4>::BYTES)));
             return true;
         }();
         (void)init;
-        splitk_main_tc_kernel<M, K4, V4><<<dim3(NS, HKV), dim3(NT), MainSmem<M, K4, V4>::BYTES, stream>>>(p);
+        splitk_main_tc_kernel<MT, K4, V4><<<dim3(NS, HKV), dim3(NT), MainSmem<MT, K4, V4>::BYTES, stream>>>(p);
     }
-    splitk_reduce_kernel<M><<<dim3(HKV, M), dim3(D), 0, stream>>>(p);
+    splitk_reduce_kernel<MT><<<dim3(HKV, M), dim3(D), 0, stream>>>(p);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -876,6 +881,7 @@ void dispatch(const Params& p, int M, cudaStream_t stream) {
         case 5: launch_m<5, K4, V4>(p, stream); break;
         case 6: launch_m<6, K4, V4>(p, stream); break;
         case 7: launch_m<7, K4, V4>(p, stream); break;
+        case 9: launch_m<9, K4, V4>(p, stream); break;
         default: launch_m<8, K4, V4>(p, stream); break;
     }
 }
@@ -900,9 +906,10 @@ void attn_decode_splitk(const DecodeArgs& a, cudaStream_t stream) {
     p.reld = reinterpret_cast<float*>(ws + WS_RELD);
     p.part = reinterpret_cast<float*>(ws + WS_PART);
     p.out = a.out;
-    if (a.cache_k4) dispatch<true, true>(p, a.M, stream);
-    else if (a.cache_v4) dispatch<false, true>(p, a.M, stream);
-    else dispatch<false, false>(p, a.M, stream);
+    const int MK = a.M == 1 && a.tc1 ? 9 : a.M;  // one row on the tensor-core path
+    if (a.cache_k4) dispatch<true, true>(p, MK, stream);
+    else if (a.cache_v4) dispatch<false, true>(p, MK, stream);
+    else dispatch<false, false>(p, MK, stream);
 }
 
 }  // namespace splitk

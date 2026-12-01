@@ -45,6 +45,7 @@
 // they stop evicting the activations, KV rings and the small kernels' evict-last constants.
 // Ported from engine/csrc/dense/gemv.cu (kernel bodies unchanged; torch launchers -> raw pointers).
 #include "kernels/common/l2.cuh"
+#include "kernels/common/riders.h"
 #include "kernels/dense/cluster.cuh"
 #include "kernels/dense/dense.cuh"
 #include "kernels/dense/dense.h"
@@ -117,6 +118,7 @@ struct ConvEpi {
   float* state;            // [3, H], oldest first
   float* out;              // [M, H]
   float* hist;             // [M, H] BF16-rounded conv inputs y, or null
+  RiderConv riders;        // rows [riders.split, M) continue their own states (riders.n == 0: none)
   __device__ int input_of(int) const { return 0; }
   __device__ const __nv_bfloat16* x_of(int) const { return x; }
   __device__ void load_ext(int c, const float (&acc)[M], float (&ext)[M + 3]) const {
@@ -131,10 +133,42 @@ struct ConvEpi {
     out[size_t(m) * H + c] = (s + ext[m + 3]) * (1.f / sqrtf(5.f));
     if (hist) hist[size_t(m) * H + c] = ext[m + 3];
   }
+  // a rider's single row m (input y): its own three previous inputs, then its state shifts by one
+  __device__ void rider_token(int c, int m, float y) const {
+    float* st = riders.state[m - riders.split];
+    const float e0 = st[c], e1 = st[H + c], e2 = st[2 * H + c];
+    const float4 cw = __ldg(reinterpret_cast<const float4*>(conv_w) + c);
+    const float s = cw.x * e0 + cw.y * e1 + cw.z * e2 + cw.w * y;
+    out[size_t(m) * H + c] = (s + y) * (1.f / sqrtf(5.f));
+    if (hist) hist[size_t(m) * H + c] = y;
+    st[c] = e1;
+    st[H + c] = e2;
+    st[2 * H + c] = y;
+  }
+  // the main sequence's rows [0, split) and its state after them
+  __device__ void main_rows(int c, const float (&ext)[M + 3], int split) const {
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+      if (m < split) token(c, m, ext);
+#pragma unroll
+    for (int s = 1; s <= M; ++s)  // constant indices keep ext[] in registers
+      if (s == split)
+#pragma unroll
+        for (int j = 0; j < 3; ++j) state[j * H + c] = ext[s + j];
+  }
   // lane-parallel (all lanes of the group hold every token's sum)
   __device__ void store(int c, const float (&acc)[M], int gl, unsigned mask) const {
     float ext[M + 3];
     load_ext(c, acc, ext);
+    if (riders.n > 0) {  // one thread does the channel (M = 1 calls are tiny)
+      if (gl == 0) {
+        main_rows(c, ext, riders.split);
+#pragma unroll
+        for (int m = 0; m < M; ++m)
+          if (m >= riders.split) rider_token(c, m, ext[3 + m]);
+      }
+      return;
+    }
 #pragma unroll
     for (int m = 0; m < M; ++m)
       if (gl == m) token(c, m, ext);
@@ -147,6 +181,13 @@ struct ConvEpi {
   __device__ void store_row(int c, const float (&acc)[M]) const {
     float ext[M + 3];
     load_ext(c, acc, ext);
+    if (riders.n > 0) {
+      main_rows(c, ext, riders.split);
+#pragma unroll
+      for (int m = 0; m < M; ++m)
+        if (m >= riders.split) rider_token(c, m, ext[3 + m]);
+      return;
+    }
 #pragma unroll
     for (int m = 0; m < M; ++m) token(c, m, ext);
 #pragma unroll
@@ -470,14 +511,16 @@ void proj(const __nv_bfloat16* xin, int M, Matrix w, const int* segments, int ns
 }
 
 void proj_conv(const __nv_bfloat16* x, int M, Matrix w, const float* conv_w, float* conv_state, float* out,
-               float* conv_hist, bool pdl, cudaStream_t stream) {
+               float* conv_hist, bool pdl, cudaStream_t stream, const RiderConv& riders) {
   require(x && conv_w && conv_state && out, "proj_conv: null argument");
   require(w.rows == H, "proj_conv: w must have 2304 rows");
+  require(riders.n == 0 || (riders.n <= kMaxRiders && riders.split >= 0 && riders.split + riders.n == M),
+          "proj_conv: rider rows must end the call");
   // M = 1: 2304 rows = 1152-2304 warps; 32-thread blocks spread them evenly over the SMs (measured: equal
   // or better than 64-256)
   launch_gemv<3072, 32, CONV_SPLITK, CONV_U_FP8, ConvEpi>(w, M, pdl, stream, [&](auto mc) {
     constexpr int MM = decltype(mc)::value;
-    return ConvEpi<MM>{x, conv_w, conv_state, out, conv_hist};
+    return ConvEpi<MM>{x, conv_w, conv_state, out, conv_hist, riders};
   });
 }
 

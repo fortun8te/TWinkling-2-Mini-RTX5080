@@ -158,7 +158,8 @@ struct Hist {
 
 // items: conv rows 0..2 (3 * kConvVecs), ring k/v rows r < m (only r >= commit restored), positions (40 * m)
 __global__ void verify_rollback_kernel(StatePtrs st, VerifyBackup bk, Hist hist, const long long* __restrict__ pos_dev,
-                                       int pos_host, const int* __restrict__ accepted_dev, int commit_host, int m) {
+                                       int pos_host, const int* __restrict__ accepted_dev, int commit_host, int m,
+                                       int hist_rows) {
   const int commit = accepted_dev ? *accepted_dev + 1 : commit_host;
   if (commit >= m) return;
   const int i = blockIdx.x * kThreads + threadIdx.x;
@@ -166,7 +167,7 @@ __global__ void verify_rollback_kernel(StatePtrs st, VerifyBackup bk, Hist hist,
     const int j = i / kConvVecs, src = commit + j;
     const ConvAt a = conv_at(i % kConvVecs);
     const float4 x = src < 3 ? *conv_row(bk.conv, a, src)
-                             : reinterpret_cast<const float4*>(hist.p[a.t])[(std::size_t(a.v) * m + src - 3) * a.cols + a.c];
+                             : reinterpret_cast<const float4*>(hist.p[a.t])[(std::size_t(a.v) * hist_rows + src - 3) * a.cols + a.c];
     *conv_row(st.conv, a, j) = x;
     return;
   }
@@ -289,15 +290,48 @@ void verify_save(const StatePtrs& st, const VerifyBackup& bk, const std::int64_t
 
 void verify_rollback(const StatePtrs& st, const VerifyBackup& bk, const float* const hist[4],
                      const std::int64_t* pos_dev, int pos_host, const std::int32_t* accepted_dev, int commit_host,
-                     int m, cudaStream_t stream) {
+                     int m, cudaStream_t stream, int hist_rows) {
   if (m < 1 || m > kMaxRows) throw std::invalid_argument("verify_rollback: width out of range");
+  if (hist_rows == 0) hist_rows = m;
+  if (hist_rows < m || hist_rows > kMaxRows) throw std::invalid_argument("verify_rollback: hist rows out of range");
   if (!accepted_dev && (commit_host < 1 || commit_host > m))
     throw std::invalid_argument("verify_rollback: commit out of range");
   const int rvec = ring_vecs_of(st);
   const long long items = 3LL * kConvVecs + NUM_SLIDING_VISITS * m * (2 * rvec + 1);
   const Hist h{{hist[0], hist[1], hist[2], hist[3]}};
   verify_rollback_kernel<<<blocks_for(items), kThreads, 0, stream>>>(
-      checked(st), bk, h, reinterpret_cast<const long long*>(pos_dev), pos_host, accepted_dev, commit_host, m);
+      checked(st), bk, h, reinterpret_cast<const long long*>(pos_dev), pos_host, accepted_dev, commit_host, m,
+      hist_rows);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+struct RiderInputs {
+  std::int32_t tok[8];
+  long long pos[8];
+};
+__global__ void rider_inputs_kernel(RiderInputs in, int n, std::int32_t* tok_dev, long long* pos_dev) {
+  const int i = threadIdx.x;
+  if (i < n) tok_dev[i] = in.tok[i], pos_dev[i] = in.pos[i];
+}
+__global__ void rider_tokens_kernel(const std::int32_t* __restrict__ tok_dev, long long* token, int row0, int n) {
+  const int i = threadIdx.x;
+  if (i < n) token[row0 + i] = tok_dev[i];
+}
+}  // namespace
+
+void set_rider_inputs(int n, const std::int32_t* tokens, const int* positions, std::int32_t* token_dev,
+                      std::int64_t* pos_dev, cudaStream_t stream) {
+  if (n < 1 || n > 7) throw std::invalid_argument("set_rider_inputs: 1..7 riders");
+  RiderInputs in{};
+  for (int i = 0; i < n; ++i) in.tok[i] = tokens[i], in.pos[i] = positions[i];
+  rider_inputs_kernel<<<1, 32, 0, stream>>>(in, n, token_dev, reinterpret_cast<long long*>(pos_dev));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void rider_tokens(const std::int32_t* token_dev, std::int64_t* token, int row0, int n, cudaStream_t stream) {
+  if (row0 < 0 || n < 1 || row0 + n > kMaxRows) throw std::invalid_argument("rider_tokens: rows out of range");
+  rider_tokens_kernel<<<1, 32, 0, stream>>>(token_dev, reinterpret_cast<long long*>(token), row0, n);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -65,13 +65,19 @@ void chain_undo(const StatePtrs& st, const StepUndo& undo, int position, cudaStr
 void verify_save(const StatePtrs& st, const VerifyBackup& bk, const std::int64_t* pos_dev, int pos_host, int m,
                  cudaStream_t stream);
 
-// After a verify call of m rows at P (history on: hist[i] fp32 [48, m, C] = each row's conv inputs) keeps
+// After a verify call of m rows at P (history on: hist[i] fp32 [48, hist_rows (0 = m), C] = each row's conv inputs) keeps
 // its first `commit` rows: conv state = cat([old, hist])[:, commit:commit + 3], ring slots of rows >= commit
 // back from the backup. commit = *accepted_dev + 1 if accepted_dev, else commit_host; nothing to do when
 // commit == m. P = *pos_dev if pos_dev, else pos_host.
 void verify_rollback(const StatePtrs& st, const VerifyBackup& bk, const float* const hist[4],
                      const std::int64_t* pos_dev, int pos_host, const std::int32_t* accepted_dev, int commit_host,
-                     int m, cudaStream_t stream);
+                     int m, cudaStream_t stream, int hist_rows = 0);
+
+// Batched decode (riders: single rows of other sequences after the main rows): token_dev[i] = tokens[i],
+// pos_dev[i] = positions[i] for i < n (stream-ordered), and token[row0 + i] = token_dev[i] (captured).
+void set_rider_inputs(int n, const std::int32_t* tokens, const int* positions, std::int32_t* token_dev,
+                      std::int64_t* pos_dev, cudaStream_t stream);
+void rider_tokens(const std::int32_t* token_dev, std::int64_t* token, int row0, int n, cudaStream_t stream);
 
 // Up to 8 verify widths, ascending (Runtime::verify_widths()).
 struct Widths {

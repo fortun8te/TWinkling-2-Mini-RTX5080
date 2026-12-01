@@ -400,7 +400,7 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
                 const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws, const float* __restrict__ wfactor,
                 int M, const float* __restrict__ conv_w, float* __restrict__ conv_state, float* __restrict__ out,
                 float* __restrict__ conv_hist, uint8_t scale_base, const ExpertLend* __restrict__ lend,
-                const int* __restrict__ lend_active) {
+                const int* __restrict__ lend_active, RiderConv riders) {
     constexpr int K = I, R = H;
     constexpr int CB = Layout<FMT>::code_bytes(K);
     __shared__ float part[DOWN_WARPS][32][4];        // per-warp partial dots of the current round
@@ -523,11 +523,38 @@ moe_down_kernel(const __nv_bfloat16* __restrict__ act, const int* __restrict__ i
                 if (conv_hist) conv_hist[static_cast<size_t>(m) * H + ch] = ext[m + 3];  // for rollback
             }
         }
+        if (riders.n == 0) {
+#pragma unroll
+            for (int j = 0; j < 3; ++j)
+#pragma unroll
+                for (int m = 1; m <= MAXM; ++m)  // constant indices keep ext[] in registers
+                    if (m == M) conv_state[j * H + ch] = ext[m + j];
+            return;
+        }
+        // Batched decode: the main sequence keeps rows [0, split) (its state after them); each rider row m >= split
+        // continues its own state (the loop above computed it from the main rows; recompute, same op order).
 #pragma unroll
         for (int j = 0; j < 3; ++j)
 #pragma unroll
-            for (int m = 1; m <= MAXM; ++m)  // constant indices keep ext[] in registers
-                if (m == M) conv_state[j * H + ch] = ext[m + j];
+            for (int m = 1; m <= MAXM; ++m)
+                if (m == riders.split) conv_state[j * H + ch] = ext[m + j];
+#pragma unroll
+        for (int m = 0; m < MAXM; ++m) {
+            if (m >= riders.split && m < M) {
+                float* st = riders.state[m - riders.split];
+                const float e0 = ld_dep(st + ch), e1 = ld_dep(st + H + ch), e2 = ld_dep(st + 2 * H + ch);
+                const float y = ext[m + 3];
+                float acc = __fmul_rn(cw.x, e0);
+                acc = __fadd_rn(acc, __fmul_rn(cw.y, e1));
+                acc = __fadd_rn(acc, __fmul_rn(cw.z, e2));
+                acc = __fadd_rn(acc, __fmul_rn(cw.w, y));
+                out[static_cast<size_t>(m) * H + ch] = __fmul_rn(__fadd_rn(acc, y), inv_sqrt5);
+                if (conv_hist) conv_hist[static_cast<size_t>(m) * H + ch] = y;
+                st[ch] = e1;
+                st[H + ch] = e2;
+                st[2 * H + ch] = y;
+            }
+        }
     }
 }
 
@@ -572,9 +599,11 @@ void moe_up(const __nv_bfloat16* x, int M, const int* idx, const void* w13, cons
 void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts, const void* w2,
               const void* w2_scale, const float* w2_factor, Format fmt, const float* conv_w, float* conv_state,
               float* out, float* conv_hist, bool pdl, cudaStream_t stream, int scale_base,
-              const ExpertLend* lend, const int* lend_active) {
+              const ExpertLend* lend, const int* lend_active, const RiderConv& riders) {
     require(M >= 1 && M <= MAXM, "M must be in 1..8");
     require(act && idx && wts && w2 && w2_scale && conv_w && conv_state && out, "moe_down: null argument");
+    require(riders.n == 0 || (riders.n <= kMaxRiders && riders.split >= 0 && riders.split + riders.n == M),
+            "moe_down: rider rows must end the call");
     require(fmt == Format::MXFP8 || w2_factor, "NVFP4 experts need a factor tensor");
     require(scale_base >= -1 && scale_base <= 192, "scale_base out of range");
     require(fmt == Format::NVFP4 || scale_base < 0, "packed scales are only supported for NVFP4");
@@ -583,7 +612,8 @@ void moe_down(const __nv_bfloat16* act, int M, const int* idx, const float* wts,
                        : moe_down_kernel<1, false>;
     launch(fn, dim3(H / TILE), DOWN_WARPS * 32, pdl, stream, act, idx,
            wts, static_cast<const uint8_t*>(w2), static_cast<const uint8_t*>(w2_scale), nv ? w2_factor : nullptr,
-           M, conv_w, conv_state, out, conv_hist, uint8_t(scale_base >= 0 ? scale_base : 0), lend, lend_active);
+           M, conv_w, conv_state, out, conv_hist, uint8_t(scale_base >= 0 ? scale_base : 0), lend, lend_active,
+           riders);
 }
 
 }  // namespace ingine::kernels::moe

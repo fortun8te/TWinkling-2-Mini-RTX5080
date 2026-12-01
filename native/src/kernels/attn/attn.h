@@ -35,6 +35,9 @@ struct DecodeArgs {
   void* workspace = nullptr;        // workspace_bytes(M) bytes, zeroed once at allocation
   std::size_t workspace_size = 0;
   __nv_bfloat16* out = nullptr;     // bf16 [M, 3072]
+  // M == 1 on the tensor-core path of M > 1 calls (the arithmetic a verify call's anchor row gets), so a batched
+  // decode rider's row matches the same sequence decoded alone. Slower than the default M = 1 path.
+  bool tc1 = false;
 };
 
 // Bytes of workspace attn_decode needs for up to max_m tokens: a counter (zero the workspace once; the

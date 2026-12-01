@@ -16,7 +16,7 @@ constexpr float QSCALE = 0.08838834764831845f * LOG2E;  // 1/sqrt(128) * log2(e)
 constexpr float NEG_INIT = -1e30f;
 constexpr float INV_SQRT5 = 1.f / 2.2360679774997896f;  // torch: x / scalar == x * (1 / float(scalar))
 constexpr float INV_3 = 1.f / 3.f;
-// workspace: int32 counter (kpos ordering for M > 1, zeroed once at allocation) then the split partials
+// workspace: int32 counter (kpos ordering for MT > 1, zeroed once at allocation) then the split partials
 // fp32 [HKV][CS][3M][PSTR]: o (D) then (max, sum)
 constexpr size_t WS_PART = 256;
 constexpr int PSTR = D + 4;
@@ -25,8 +25,9 @@ constexpr size_t ws_bytes(int M) { return WS_PART + size_t(HKV) * CS * GQA * M *
 constexpr int NT = 256;  // threads per block (8 warps) for every M
 
 // dynamic shared memory layout (floats), per M
-template <int M, bool FULL = true, bool F8 = false, bool V4 = false>
+template <int MT, bool FULL = true, bool F8 = false, bool V4 = false>
 struct Smem {
+    static constexpr int M = MT == 9 ? 1 : MT;  // MT 9: one row on the tensor-core path (batched decode riders)
     static constexpr int ROWS = GQA * M;
     // staged inputs (dead once the main loop starts)
     static constexpr int Q = 0;                          // proj q rows [M][3][D]
@@ -44,7 +45,7 @@ struct Smem {
     static constexpr int RED_ML = RED_O + MAXWARPS * GQA * D;
     static constexpr int MERGE_END = RED_ML + MAXWARPS * GQA * 2;
     static constexpr int UNION_END = STAGE_END > MERGE_END ? STAGE_END : MERGE_END;
-    // M > 1: K/V tiles loaded by the whole block (own region, so the first tiles are in flight while q /
+    // MT > 1: K/V tiles loaded by the whole block (own region, so the first tiles are in flight while q /
     // rel and the owner's convolutions are computed); 16-byte chunks are XOR-swizzled by key.
     // BF16 caches: double-buffered 16-bit stages [2][KT][2][D], K rows bf16, V rows converted to fp16
     // in place. E4M3 caches: two raw tiles [2][K: KT][D] + [V: KT][D] bytes (K chunks swizzled; K is
@@ -55,17 +56,17 @@ struct Smem {
     static constexpr int RAW_V_STRIDE = V4 ? ((value4::kPackedBytes + sizeof(float) + 15) & ~15) : D;
     static constexpr int RAW_TILE_BYTES = KT * (D + RAW_V_STRIDE);
     static constexpr int KVS = (UNION_END + 3) & ~3;
-    static constexpr int KPS = KVS + (M > 1 ? (F8 ? 2 * RAW_TILE_BYTES / 4 : 2 * KT * D) : 0);  // kpos [2][KT]
-    static constexpr int SRP = KPS + (M > 1 && HAS_SRP ? 2 * KT : 0);     // rel_proj window [2][DREL][KT + MAXM]
-    static constexpr int TILE_END = SRP + (M > 1 && HAS_SRP ? 2 * DREL * (KT + MAXM) : 0);
+    static constexpr int KPS = KVS + (MT > 1 ? (F8 ? 2 * RAW_TILE_BYTES / 4 : 2 * KT * D) : 0);  // kpos [2][KT]
+    static constexpr int SRP = KPS + (MT > 1 && HAS_SRP ? 2 * KT : 0);     // rel_proj window [2][DREL][KT + MAXM]
+    static constexpr int TILE_END = SRP + (MT > 1 && HAS_SRP ? 2 * DREL * (KT + MAXM) : 0);
     // dedicated regions
     static constexpr int GATE = (TILE_END + 3) & ~3;     // this block's output gates [ROWS][OD]
     static constexpr int SINK = GATE + ROWS * OD;        // [ROWS]
     static constexpr int NKV = (SINK + ROWS + 3) & ~3;   // new k/v bf16 [2][M][D] (as floats: M * D)
     static constexpr int RELP0 = NKV + M * D;            // rel_proj[:, 0..7] [16][8]
     static constexpr int NST = RELP0 + DREL * 8;         // advanced conv state [3][2][D]
-    // M > 1 tensor-core path: query rows r = 3 token + head, padded to NRP (multiple of 8)
-    static constexpr int NRP = M > 1 ? (ROWS + 7) / 8 * 8 : 0;
+    // MT > 1 tensor-core path: query rows r = 3 token + head, padded to NRP (multiple of 8)
+    static constexpr int NRP = MT > 1 ? (ROWS + 7) / 8 * 8 : 0;
     static constexpr int QB = NST + 3 * 2 * D;           // q bf16 [NRP][D] (swizzled; as floats NRP D / 2)
     static constexpr int RELD = QB + NRP * D / 2;        // rel fp32 [NRP][16]
     static constexpr int PSTRIDE = KT + 8;               // fp16 per P row (80 B / 48 B: conflict-free ldmatrix)
@@ -282,14 +283,15 @@ struct Buf {
     float rp[U];  // rel_proj[c][dp] (0 if dp >= 1024)
 };
 
-template <int M, bool FULL, bool F8, bool V4>
+template <int MT, bool FULL, bool F8, bool V4>
 __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Params p) {
+    constexpr int M = MT == 9 ? 1 : MT;
     static_assert(!V4 || (FULL && F8), "invalid cache precision");
     using CT = std::conditional_t<F8, __nv_fp8_storage_t, __nv_bfloat16>;  // cache element
     using KV = std::conditional_t<F8, uint2, uint4>;                        // 8 dims of a cache row
     using CacheBuf = Buf<KV, std::conditional_t<V4, value4::Slice, KV>>;
     constexpr int KW = 8, ROWS = GQA * M;  // KW: key-slice warps of the M = 1 path
-    using L = Smem<M, FULL, F8, V4>;
+    using L = Smem<MT, FULL, F8, V4>;
     extern __shared__ __align__(16) float sm[];
     __nv_bfloat16(*s_nkv)[M][D] = reinterpret_cast<__nv_bfloat16(*)[M][D]>(sm + L::NKV);
 
@@ -361,7 +363,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         load_kv(b, base);
         load_rp(b, base);
     };
-    // ---- M > 1 key tiles: constants, layout and the cp.async issue of one tile (used by the M > 1 path)
+    // ---- MT > 1 key tiles: constants, layout and the cp.async issue of one tile (used by the MT > 1 path)
     constexpr int KT = L::KT, NE = KT + M - 1, NRP = L::NRP, NTN = NRP / 8, KM = KT / 16;
     constexpr int PSTRIDE = L::PSTRIDE;
     __nv_bfloat16* kvs = reinterpret_cast<__nv_bfloat16*>(sm + L::KVS);
@@ -399,13 +401,13 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
-    // E4M3 caches, M > 1: tile t of this block (keys rank KT + t CS KT ..) is copied as raw E4M3 rows into
+    // E4M3 caches, MT > 1: tile t of this block (keys rank KT + t CS KT ..) is copied as raw E4M3 rows into
     // slot t % NRAW of the stage region: K rows with their 16-byte chunks XOR-swizzled by key (read
     // straight into mma fragments), then V rows (widened to fp16 in the staging region, which is dead once
     // q / rel and the owner's convs are done). Every call commits a group (empty past the end), so the
     // group count per tile is fixed.
     constexpr int NRAW = 2, RAWB = L::RAW_TILE_BYTES;
-    static_assert(!F8 || M == 1 || (NRAW * RAWB == (L::KPS - L::KVS) * 4 && KT * D * 2 <= L::UNION_END * 4),
+    static_assert(!F8 || MT == 1 || (NRAW * RAWB == (L::KPS - L::KVS) * 4 && KT * D * 2 <= L::UNION_END * 4),
                   "E4M3 tiles and the widened V tile must fit the stage and staging regions");
     char* const raw = reinterpret_cast<char*>(sm + L::KVS);
     __half* const wv = reinterpret_cast<__half*>(sm);  // E4M3: the widened V tile [KT][D], chunks swizzled
@@ -455,7 +457,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
     // round trip that is not queued behind the K/V burst (issued after the wait, ahead of the staged
     // inputs, the burst delays them by ~2 us; behind them it costs a round trip).
     CacheBuf A, B;
-    if constexpr (M == 1) {
+    if constexpr (MT == 1) {
         if (c0 < old_end) load_kv(A, c0);
         if (c0 + STEP < old_end) load_kv(B, c0 + STEP);
         if (c0 < old_end) load_rp(A, c0);
@@ -490,7 +492,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         }
     }
 
-    if constexpr (M > 1 && F8) {  // staged inputs as the oldest group, then the first NRAW tiles behind them
+    if constexpr (MT > 1 && F8) {  // staged inputs as the oldest group, then the first NRAW tiles behind them
         asm volatile("cp.async.commit_group;" ::: "memory");
 #pragma unroll 1
         for (int t = 0; t < NRAW; ++t) issue_raw(t);
@@ -499,7 +501,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
     } else {
         asm volatile("cp.async.wait_all;" ::: "memory");
         __syncthreads();
-        if constexpr (M > 1) {
+        if constexpr (MT > 1) {
             if (rank * KT < L_old) issue(0, rank * KT);  // in flight during q / rel and the owner's work
         }
     }
@@ -508,11 +510,11 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
 
     // ---- q and rel post-processing, once per block. q: one warp per row (lane = 4 dims); rel: one
     // half-warp per row. Fixed trip counts and clamped rows (no branches), so the reductions of a warp's
-    // rows overlap. Results: scaled q (fp32, M = 1) or exact bf16 q (M > 1), bf16-valued rel.
+    // rows overlap. Results: scaled q (fp32, M = 1) or exact bf16 q (MT > 1), bf16-valued rel.
     auto tau_of = [&](int t) {
         return p.log_scaling ? 1.f + 0.1f * logf(fmaxf(float(p0 + t + 1) * (1.f / 8192.f), 1.f)) : 1.f;
     };
-    if constexpr (M == 1) {  // 6 items, one per warp
+    if constexpr (MT == 1) {  // 6 items, one per warp
         if (warp < 2 * GQA) {
             const int i = warp % GQA;
             const float tau = tau_of(0);
@@ -565,13 +567,13 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
             if (rr < ROWS) sm[L::RELD + row * DREL + c] = y;
         }
     }
-    if constexpr (M > 1) {  // padding rows: zero q and rel
+    if constexpr (MT > 1) {  // padding rows: zero q and rel
         for (int i = tid; i < (L::NRP - ROWS) * D / 2; i += NT) sm[L::QB + ROWS * D / 2 + i] = 0.f;
         for (int i = tid; i < (L::NRP - ROWS) * DREL; i += NT) sm[L::RELD + ROWS * DREL + i] = 0.f;
     }
     __syncthreads();
     float qv[GQA][8], relv[GQA];
-    if constexpr (M == 1) {
+    if constexpr (MT == 1) {
 #pragma unroll
         for (int i = 0; i < GQA; ++i) {
             const float4* qa = reinterpret_cast<const float4*>(sm + L::Q + (tok * GQA + i) * D + c * 8);
@@ -683,7 +685,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
 #pragma unroll
                 for (int i = 0; i < GQA; ++i) {
                     const float bias = hsum16(relv[i] * rp);
-                    if (need[u]) s[u][i] = fmaf(bf16r(bias), LOG2E, s[u][i]);  // one rounding (as M > 1)
+                    if (need[u]) s[u][i] = fmaf(bf16r(bias), LOG2E, s[u][i]);  // one rounding (as MT > 1)
                 }
             }
         }
@@ -717,7 +719,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         }
     };
 
-    if constexpr (M == 1) {
+    if constexpr (MT == 1) {
         if (owner) {  // the call's own key first, from shared memory, while the K/V stream is in flight
             Buf<uint4> N;  // BF16 (holding E4M3 values when F8)
 #pragma unroll
@@ -789,7 +791,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
             if (d4 == 0) __stcg(reinterpret_cast<float2*>(part + row * PSTR + D), make_float2(mx, l));
         }
     } else {
-        // ---- M > 1 on tensor cores. Rows r = 3 token + head (NRP padded), tiles of KT keys loaded once
+        // ---- MT > 1 on tensor cores. Rows r = 3 token + head (NRP padded), tiles of KT keys loaded once
         // per block with cp.async (double-buffered, round robin over the cluster, with kpos and the
         // rel_proj window of the distances a full in-order ring / the linear cache implies).
         //   S^T (keys x rows) = K Q^T: mma m16n8k16 bf16 (exact bf16 q and k, fp32 sums), items (16 keys,
@@ -1103,7 +1105,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
     }
     // every partial of the head is written, and every block of the head is done reading the ring
     asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
-    if (!FULL && M > 1 && owner && tid == NT - 1) {  // kpos is read by every head: the last head writes it
+    if (!FULL && MT > 1 && owner && tid == NT - 1) {  // kpos is read by every head: the last head writes it
         __threadfence();
         if (atomicAdd(p.counter, 1) == HKV - 1) {
             __threadfence();
@@ -1138,7 +1140,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
         p.out[size_t(row / GQA) * HQ * D + (g * GQA + row % GQA) * D + dim] = __float2bfloat16_rn(bf16r(a / l) * gate);
     }
 
-    // owner: the global writes, at the end so they delay nothing (and, for M > 1 on a ring, because the
+    // owner: the global writes, at the end so they delay nothing (and, for MT > 1 on a ring, because the
     // overwritten slots were still being read)
     if (owner) {
         for (int idx = tid; idx < 2 * M * 16; idx += NT) {  // new K/V rows
@@ -1162,7 +1164,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, 2) attn_decode_kernel(const Par
             const int i = idx / (2 * D), kv = (idx / D) % 2, ch = idx % D;
             (kv ? p.conv_v : p.conv_k)[i * CONV_C + g * D + ch] = sm[L::NST + idx];
         }
-        if (!FULL && M == 1 && g == 0 && tid == 0) p.kpos[p0 & (WIN - 1)] = p0;
+        if (!FULL && MT == 1 && g == 0 && tid == 0) p.kpos[p0 & (WIN - 1)] = p0;
     }
 }
 
@@ -1178,14 +1180,15 @@ struct Kernel {
     size_t smem;
 };
 
-template <int M, bool FULL, bool F8, bool V4>
+template <int MT, bool FULL, bool F8, bool V4>
 Kernel kernel_of() {
+    constexpr int M = MT == 9 ? 1 : MT;
     static const Kernel k = [] {
-        const KernelFn f = attn_decode_kernel<M, FULL, F8, V4>;
+        const KernelFn f = attn_decode_kernel<MT, FULL, F8, V4>;
         CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
         CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        int(Smem<M, FULL, F8, V4>::BYTES)));
-        return Kernel{f, M, Smem<M, FULL, F8, V4>::BYTES};
+                                        int(Smem<MT, FULL, F8, V4>::BYTES)));
+        return Kernel{f, M, Smem<MT, FULL, F8, V4>::BYTES};
     }();
     return k;
 }
@@ -1200,6 +1203,9 @@ Kernel select(int M) {
         case 5: return kernel_of<5, FULL, F8, V4>();
         case 6: return kernel_of<6, FULL, F8, V4>();
         case 7: return kernel_of<7, FULL, F8, V4>();
+        case 9:  // one row on the tensor-core path; E4M3 caches here keep the M = 1 path (their tiles need M > 1 staging)
+            if constexpr (F8) return kernel_of<1, FULL, F8, V4>();
+            else return kernel_of<9, FULL, F8, V4>();
         default: return kernel_of<8, FULL, F8, V4>();
     }
 }
@@ -1276,9 +1282,10 @@ void attn_decode_impl(const DecodeArgs& a, cudaStream_t stream) {
     p.counter = static_cast<int*>(a.workspace);
     p.part = reinterpret_cast<float*>(static_cast<char*>(a.workspace) + WS_PART);
     p.out = a.out;
-    const Kernel k = a.cache_v4 ? select<true, true, true>(M)
-                                     : full ? (a.cache_fp8 ? select<true, true>(M) : select<true>(M))
-                                            : (a.cache_fp8 ? select<false, true>(M) : select<false>(M));
+    const int MK = M == 1 && a.tc1 ? 9 : M;  // one row on the tensor-core path
+    const Kernel k = a.cache_v4 ? select<true, true, true>(MK)
+                                     : full ? (a.cache_fp8 ? select<true, true>(MK) : select<true>(MK))
+                                            : (a.cache_fp8 ? select<false, true>(MK) : select<false>(MK));
     cudaLaunchAttribute attrs[2];
     const cudaLaunchConfig_t cfg = launch_config(k, stream, attrs);
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, k.fn, p));
