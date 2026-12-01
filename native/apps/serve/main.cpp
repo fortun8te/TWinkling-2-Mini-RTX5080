@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <csignal>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -67,6 +68,7 @@ ingine::model::Sampling generation_defaults(const std::filesystem::path& model_d
 int main(int argc, char** argv) {
   std::string model_dir, host = "127.0.0.1", ablation, backend = "fast", model_id, log_level = "INFO";
   int port = 8003, max_ctx = 65536, max_queue = 4, max_model_len = 0, park_mb = -1, prefill_chunk = 3072;
+  int short_slot_ctx = -1, read_yield_chunk = -1, read_yield_share = -1;
   int park_host_mb = 0;
   bool embed_host = false;
   int prefill_stage_mib = 0;
@@ -114,6 +116,17 @@ int main(int argc, char** argv) {
             &park_host_mb);
   ap.option("--prefill-chunk", "", "tokens per prefill chunk (1..4096; larger chunks use more scratch)",
             &prefill_chunk);
+  ap.option("--short-slot-ctx", "",
+            "opt-in context limit (tokens) for a memory-bounded 2nd short slot serviced between long prefill "
+            "chunks (0 = off; env INGINE_SHORT_SLOT_CTX; auto-disabled if VRAM reserve is tight)",
+            &short_slot_ctx);
+  ap.option("--read-yield-chunk", "",
+            "prefill chunk rows when another short request is active or waiting (default 512; env INGINE_READ_YIELD_CHUNK)",
+            &read_yield_chunk);
+  ap.option("--read-yield-share", "",
+            "percentage of previous long-prefill chunk wall time budgeted to the short slot (1..90, default 25; "
+            "env INGINE_READ_YIELD_SHARE)",
+            &read_yield_share);
   ap.flag("--embed-host", "keep the token embedding table (0.93 GB) in pinned host memory (RTX 5080 port)", &embed_host);
   ap.option("--expert-plan", "", "routed-expert placement JSON: hot (VRAM), host-tier and pruned experts per layer",
             &expert_plan);
@@ -160,6 +173,24 @@ int main(int argc, char** argv) {
     std::cerr << "ingine-serve: error: --temperature must be in [0, 2] and --top-p in (0, 1]\n";
     return 2;
   }
+  if (short_slot_ctx < 0) {
+    const char* e = std::getenv("INGINE_SHORT_SLOT_CTX");
+    short_slot_ctx = e ? std::atoi(e) : 0;
+  }
+  if (read_yield_chunk < 0) {
+    const char* e = std::getenv("INGINE_READ_YIELD_CHUNK");
+    read_yield_chunk = e ? std::atoi(e) : 512;
+  }
+  if (read_yield_share < 0) {
+    const char* e = std::getenv("INGINE_READ_YIELD_SHARE");
+    read_yield_share = e ? std::atoi(e) : 25;
+  }
+  if ((short_slot_ctx != 0 && short_slot_ctx < 64) || read_yield_chunk < 16 || read_yield_share < 1 ||
+      read_yield_share > 90) {
+    std::cerr << "ingine-serve: error: --short-slot-ctx must be 0 or >= 64, --read-yield-chunk >= 16, "
+                 "and --read-yield-share in 1..90\n";
+    return 2;
+  }
 
   auto& log = ingine::engine::server_log();
   if (!ingine::engine::set_log_level(log_level)) {
@@ -201,6 +232,9 @@ int main(int argc, char** argv) {
       options.expert_plan = expert_plan;
       options.prefill_stage_mib = prefill_stage_mib;
       options.prefill_overlap = prefill_overlap;
+      options.short_slot_ctx = short_slot_ctx;
+      options.read_yield_chunk = read_yield_chunk;
+      options.read_yield_share = read_yield_share;
       generator = ingine::model::make_generator(options);
 #else
       log.critical("--engine: this ingine-serve was built without ingine_model (src/model)");

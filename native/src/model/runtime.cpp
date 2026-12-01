@@ -4,6 +4,7 @@
 #include "model/runtime.h"
 
 #include "core/device.h"
+#include "kernels/common/value4.h"
 #include "kernels/moe/moe.h"
 
 #include <spdlog/spdlog.h>
@@ -158,6 +159,11 @@ void Runtime::init() {
 
 Runtime::~Runtime() {
   if (stream_) cudaStreamSynchronize(stream_);
+  if (short_graph_) {
+    cudaGraphExecDestroy(short_graph_);
+    short_graph_ = nullptr;
+  }
+  short_decoder_.reset();
   for (auto& [m, exec] : graphs_) cudaGraphExecDestroy(exec);
   graphs_.clear();
   decoder_.reset();
@@ -589,6 +595,7 @@ void Runtime::setup_prefill_lend(void* arena, std::size_t arena_bytes, void* ext
   if (total_lent == 0) return;
 
   std::array<kernels::moe::ExpertLend, LAYERS> table{};
+  std::array<kernels::moe::ExpertLend, LAYERS> perm_table{};
   char* dst_extra = static_cast<char*>(extra);
   char* dst_arena = static_cast<char*>(arena);
   int layers_lent = 0, perm_experts = 0, arena_experts = 0;
@@ -622,6 +629,7 @@ void Runtime::setup_prefill_lend(void* arena, std::size_t arena_bytes, void* ext
     table[l].w13_scale = carve_copy(dst, perm, ex.w13_scale, first, count, b13s[l], true);
     table[l].w2 = carve_copy(dst, perm, ex.w2, first, count, b2[l], false);
     table[l].w2_scale = carve_copy(dst, perm, ex.w2_scale, first, count, b2s[l], true);
+    if (perm) perm_table[l] = table[l];
   }
   const std::size_t used_extra = extra ? std::size_t(dst_extra - static_cast<char*>(extra)) : 0;
   const std::size_t used_arena = arena ? std::size_t(dst_arena - static_cast<char*>(arena)) : 0;
@@ -630,10 +638,73 @@ void Runtime::setup_prefill_lend(void* arena, std::size_t arena_bytes, void* ext
   lend_total_ = total_lent;
   CUDA_CHECK(cudaMemcpy(decoder_->lend_table(), table.data(), sizeof(table), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemset(decoder_->lend_active(), 0, sizeof(int)));
+  if (short_decoder_) {
+    // Short slot uses ONLY permanent extra_lend_ experts (never arena_) so mid-prefill yield decode
+    // never aliases Prefiller::arena_ and pays zero lend-copy overhead at yield boundaries.
+    CUDA_CHECK(cudaMemcpy(short_decoder_->lend_table(), perm_table.data(), sizeof(perm_table), cudaMemcpyHostToDevice));
+    const int active = perm_experts > 0 ? 1 : 0;
+    CUDA_CHECK(cudaMemcpy(short_decoder_->lend_active(), &active, sizeof(int), cudaMemcpyHostToDevice));
+  }
   spdlog::info("prefill arena lend: +{} decode experts across {} layers (arena: +{} / {:.1f}/{:.1f} MiB, permanent: +{} / {:.1f}/{:.1f} MiB)",
                total_lent, layers_lent, arena_experts, double(used_arena) / (1024.0 * 1024.0),
                double(arena_bytes) / (1024.0 * 1024.0), perm_experts, double(used_extra) / (1024.0 * 1024.0),
                double(extra_bytes) / (1024.0 * 1024.0));
+}
+
+std::size_t Runtime::short_slot_estimate_bytes(int short_ctx) const {
+  if (short_ctx <= 0) return 0;
+  const std::size_t ring_elem = state_.ring_fp8 ? 1 : 2;
+  const std::size_t rings = 2 * std::size_t(NUM_SLIDING_VISITS) * WINDOW * KV_DIM * ring_elem +
+                            std::size_t(NUM_SLIDING_VISITS) * WINDOW * sizeof(std::int64_t);
+  const std::size_t k_row = options_.kv_k4 ? std::size_t(KV_HEADS) * kernels::value4::kHeadBytes
+                                           : std::size_t(KV_DIM) * (options_.kv_fp8 ? 1 : 2);
+  const std::size_t v_row = options_.kv_v4 ? std::size_t(KV_HEADS) * kernels::value4::kHeadBytes
+                                           : std::size_t(KV_DIM) * (options_.kv_fp8 ? 1 : 2);
+  const std::size_t full_kv = std::size_t(NUM_FULL_VISITS) * std::size_t(short_ctx) * (k_row + v_row);
+  const std::size_t convs = std::size_t(NUM_VISITS) * (CONV_K - 1) * (2 * KV_DIM + 2 * HIDDEN) * sizeof(float);
+  // 24 MiB covers short Decoder workspace, width-1 CUDA graph nodes, and short logits buffer.
+  return rings + full_kv + convs + (24u << 20);
+}
+
+void Runtime::enable_short_slot(int short_ctx) {
+  if (short_ctx < 64 || short_ctx > options_.max_ctx)
+    throw std::invalid_argument("short_slot_ctx must be in 64..max_ctx");
+  if (short_graph_) {
+    cudaGraphExecDestroy(short_graph_);
+    short_graph_ = nullptr;
+  }
+  short_decoder_.reset();
+  short_state_ = make_state(short_ctx, options_.kv_fp8, options_.kv_v4, false, options_.kv_k4);
+  short_decoder_ = std::make_unique<Decoder>(weights_, ablation_, short_state_, true);
+  Buffers& b = buffers(1);
+  // Warm up outside capture so pointer tables & kernel attributes are initialized, then capture width-1 graph.
+  for (int i = 0; i < 2; ++i) short_decoder_->decode(b, pos(), false, stream_, nullptr);
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  cudaGraph_t graph = nullptr;
+  CUDA_CHECK(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
+  try {
+    short_decoder_->decode(b, pos(), false, stream_, nullptr);
+  } catch (...) {
+    cudaStreamEndCapture(stream_, &graph);
+    if (graph) cudaGraphDestroy(graph);
+    throw;
+  }
+  CUDA_CHECK(cudaStreamEndCapture(stream_, &graph));
+  cudaGraphExec_t exec = nullptr;
+  const cudaError_t err = cudaGraphInstantiate(&exec, graph, 0);
+  cudaGraphDestroy(graph);
+  CUDA_CHECK(err);
+  CUDA_CHECK(cudaGraphUpload(exec, stream_));
+  short_graph_ = exec;
+  reset_state(short_state_, stream_);
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  short_slot_ctx_ = short_ctx;
+}
+
+const float* Runtime::run_short_step() {
+  if (!short_graph_) throw std::logic_error("short slot is not enabled");
+  CUDA_CHECK(cudaGraphLaunch(short_graph_, stream_));
+  return static_cast<const float*>(buffers(1).logits.data);
 }
 
 void Runtime::populate_prefill_lend() {

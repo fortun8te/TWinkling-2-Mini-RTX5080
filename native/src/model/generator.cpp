@@ -16,6 +16,8 @@
 #include "model/spec.h"
 #include "model/vision.h"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -153,6 +155,9 @@ class EngineGenerator final : public Generator {
     const auto widths = rt_.verify_widths();
     return drafter_ && !widths.empty() ? *std::max_element(widths.begin(), widths.end()) - 1 : 0;
   }
+  int short_slot_ctx() const override { return rt_.short_slot_ctx(); }
+  int read_yield_chunk() const override { return std::clamp(options_.read_yield_chunk, 16, options_.prefill_chunk); }
+  int read_yield_share() const override { return std::clamp(options_.read_yield_share, 1, 90); }
 
  private:
   EngineGenerator(const RuntimeOptions& options, std::unique_ptr<Runtime> runtime)
@@ -185,9 +190,31 @@ class EngineGenerator final : public Generator {
     checkpoint_drafter_ = carved(rt_.checkpoint_bytes());
     checkpoint_logits_ = checkpoint_drafter_ + (drafter_ ? carved(drafter_->checkpoint_bytes()) : 0);
     checkpoint_ = std::make_unique<PinnedHostBuffer>(checkpoint_logits_ + logits_.bytes);
-    // the vision tower's weights are resident: loaded before extra lend and park budgets are measured
+    // the vision tower's weights are resident: loaded before short-slot, extra lend and park budgets are measured
     if (options.vision) vision_ = std::make_unique<VisionEncoder>(options.model_dir, rt_.stream());
     CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+    const std::size_t safety_reserve = [&] {
+      const char* res_env = std::getenv("INGINE_LEND_RESERVE_MIB");
+      return (res_env ? std::size_t(std::max(0, std::atoi(res_env))) : std::size_t(vision_ ? 512 : 256)) << 20;
+    }();
+    if (options.short_slot_ctx > 0) {
+      const int req_ctx = std::min(options.short_slot_ctx, options.max_ctx);
+      std::size_t free = 0, total = 0;
+      CUDA_CHECK(cudaMemGetInfo(&free, &total));
+      const std::size_t need = rt_.short_slot_estimate_bytes(req_ctx);
+      if (req_ctx >= 64 && free >= need + safety_reserve) {
+        rt_.enable_short_slot(req_ctx);
+        short_logits_ = DeviceBuffer(std::size_t(UNPADDED_VOCAB) * sizeof(float));
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        spdlog::info("short slot enabled: ctx={} (est {:.1f} MiB, {:.1f} MiB free remaining, yield_chunk={}, share={}%)",
+                     req_ctx, double(need) / (1024.0 * 1024.0), double(free) / (1024.0 * 1024.0),
+                     read_yield_chunk(), read_yield_share());
+      } else {
+        spdlog::warn("short slot disabled: requested ctx={} needs {:.1f} MiB + {:.1f} MiB reserve, only {:.1f} MiB free",
+                     req_ctx, double(need) / (1024.0 * 1024.0), double(safety_reserve) / (1024.0 * 1024.0),
+                     double(free) / (1024.0 * 1024.0));
+      }
+    }
     {
       const std::size_t cold = rt_.cold_expert_bytes();
       const std::size_t arena_b = prefiller_.lend_arena_bytes();
@@ -199,15 +226,12 @@ class EngineGenerator final : public Generator {
       if (lend_enabled && need_extra > 0) {
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        const char* res_env = std::getenv("INGINE_LEND_RESERVE_MIB");
-        const std::size_t reserve =
-            (res_env ? std::size_t(std::max(0, std::atoi(res_env))) : std::size_t(vision_ ? 512 : 256)) << 20;
         const bool use_headroom = [] {
           const char* e = std::getenv("INGINE_LEND_HEADROOM");
           return e && std::atoi(e) != 0;
         }();
         const std::size_t cap = use_headroom ? need_extra : std::min(need_extra, prefiller_.reclaimed_bytes());
-        const std::size_t avail = free > reserve ? free - reserve : 0;
+        const std::size_t avail = free > safety_reserve ? free - safety_reserve : 0;
         const std::size_t grant = std::min(cap, avail) & ~std::size_t(255);
         if (grant >= (8u << 20)) extra_lend_ = DeviceBuffer(grant);
       }
@@ -253,7 +277,7 @@ class EngineGenerator final : public Generator {
     GenerateStats stats;
     head::SamplerRng rng;
     rng.seed = sampling.seed ? *sampling.seed : (std::uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
 
     auto t = std::chrono::steady_clock::now();
     // Map the admitted request (including speculative padding) before mutating the live
@@ -261,7 +285,12 @@ class EngineGenerator final : public Generator {
     rt_.state().ensure_full_rows(n + std::max(0, max_new_tokens) + reserve);
     try {
       const bool use_flash = flash_ && (sampling.temperature <= 0.f || !sampling.forced.empty());
-      prefill(prompt, full_prompt.images, use_flash, stats);
+      if (!prefill(prompt, full_prompt.images, use_flash, stats)) {
+        stats.prompt_tokens = n;
+        stats.image_tokens = image_tokens;
+        stats.prefill_seconds = seconds_since(t);
+        return stats;
+      }
       stats.prompt_tokens = n;
       stats.image_tokens = image_tokens;
       if (spec_) {
@@ -285,6 +314,136 @@ class EngineGenerator final : public Generator {
     }
     stats.decode_seconds = seconds_since(t);
     return stats;
+  }
+
+  void short_begin(std::span<const std::int32_t> prompt, int max_new_tokens, const Sampling& sampling,
+                   std::span<const std::int32_t> stop_ids) override {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (rt_.short_slot_ctx() <= 0) throw std::logic_error("short slot is not enabled");
+    if (prompt.empty()) throw std::invalid_argument("short prompt is empty");
+    const int n = int(prompt.size());
+    int budget = max_new_tokens;
+    if (!sampling.forced.empty()) budget = std::min(budget, int(sampling.forced.size()));
+    if (n + std::int64_t(budget) > rt_.short_slot_ctx()) {
+      budget = rt_.short_slot_ctx() - n;
+      if (budget <= 0)
+        throw std::invalid_argument("short prompt of " + std::to_string(n) + " tokens exceeds short_slot_ctx " +
+                                    std::to_string(rt_.short_slot_ctx()));
+    }
+    ShortSession s;
+    s.prompt.assign(prompt.begin(), prompt.end());
+    s.max_new_tokens = budget;
+    s.sampling = sampling;
+    s.sampling.forced = {};  // copied into s.forced below so span stays valid
+    s.forced.assign(sampling.forced.begin(), sampling.forced.end());
+    s.stop_ids.assign(stop_ids.begin(), stop_ids.end());
+    s.rng.seed = sampling.seed ? *sampling.seed : (std::uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
+    s.stats.prompt_tokens = n;
+    s.t_prefill_start = std::chrono::steady_clock::now();
+
+    State& st = rt_.short_state();
+    const cudaStream_t stream = rt_.stream();
+    const bool extend = !short_tokens_in_state_.empty() && int(short_tokens_in_state_.size()) < n &&
+                        std::equal(short_tokens_in_state_.begin(), short_tokens_in_state_.end(), s.prompt.begin());
+    if (extend) {
+      s.prefill_pos = int(short_tokens_in_state_.size());
+      s.stats.reused_tokens = s.prefill_pos;
+      s.stats.reuse = Reuse::Extend;
+    } else {
+      reset_state(st, stream);
+      short_tokens_in_state_.clear();
+      s.prefill_pos = 0;
+      s.stats.reused_tokens = 0;
+      s.stats.reuse = Reuse::None;
+    }
+    st.length = s.prefill_pos;
+    s.active = true;
+    short_session_ = std::move(s);
+  }
+
+  ShortStepResult short_step(int max_prefill_chunk) override {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    ShortStepResult res;
+    if (!short_session_.active || short_session_.finished) {
+      res.done = true;
+      res.stats = short_session_.stats;
+      return res;
+    }
+    auto& s = short_session_;
+    const cudaStream_t stream = rt_.stream();
+    const int n = int(s.prompt.size());
+    auto is_stop = [&](std::int32_t tok) {
+      return std::find(s.stop_ids.begin(), s.stop_ids.end(), tok) != s.stop_ids.end();
+    };
+    try {
+      if (!s.prefill_done) {
+        const int chunk = std::clamp(max_prefill_chunk, 16, options_.prefill_chunk);
+        const int T = std::min(chunk, n - s.prefill_pos);
+        rt_.vacate_prefill_lend();
+        prefiller_.sync_transfer_after_stream(stream);
+        CUDA_CHECK(cudaMemcpyAsync(chunk_tokens_.p, s.prompt.data() + s.prefill_pos,
+                                   std::size_t(T) * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
+        const bool last_chunk = (s.prefill_pos + T == n);
+        float* out_logits = last_chunk ? static_cast<float*>(short_logits_.p) : nullptr;
+        prefiller_.run(rt_.short_state(), static_cast<const std::int32_t*>(chunk_tokens_.p), T, s.prefill_pos,
+                       out_logits, nullptr, {});
+        short_tokens_in_state_.insert(short_tokens_in_state_.end(), s.prompt.begin() + s.prefill_pos,
+                                      s.prompt.begin() + s.prefill_pos + T);
+        s.prefill_pos += T;
+        if (last_chunk) {
+          std::int32_t tok = sample(static_cast<const float*>(short_logits_.p), s.sampling, s.rng);
+          if (!s.forced.empty()) tok = s.forced[0];
+          s.stats.prefill_seconds = seconds_since(s.t_prefill_start);
+          s.t_decode_start = std::chrono::steady_clock::now();
+          s.prefill_done = true;
+          s.generated = 1;
+          s.stats.generated_tokens = 1;
+          s.pending_tok = tok;
+          s.next_pos = n;
+          res.tokens.push_back(tok);
+          if (s.generated >= s.max_new_tokens || is_stop(tok)) {
+            s.finished = true;
+            s.stats.decode_seconds = seconds_since(s.t_decode_start);
+            res.done = true;
+            res.stats = s.stats;
+          }
+        } else {
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+        return res;
+      }
+
+      // Decode one width-1 step on short_state_ using short_decoder_'s CUDA graph (permanent extra_lend_ only).
+      const std::int32_t in_tok[1] = {s.pending_tok};
+      rt_.set_inputs(in_tok, s.next_pos);
+      const float* logits = rt_.run_short_step();
+      short_tokens_in_state_.push_back(s.pending_tok);
+      std::int32_t tok = sample(logits, s.sampling, s.rng);
+      if (s.generated < int(s.forced.size())) tok = s.forced[std::size_t(s.generated)];
+      ++s.next_pos;
+      ++s.generated;
+      s.stats.generated_tokens = s.generated;
+      s.pending_tok = tok;
+      res.tokens.push_back(tok);
+      if (s.generated >= s.max_new_tokens || is_stop(tok)) {
+        s.finished = true;
+        s.stats.decode_seconds = seconds_since(s.t_decode_start);
+        res.done = true;
+        res.stats = s.stats;
+      }
+      return res;
+    } catch (...) {
+      short_cancel();
+      throw;
+    }
+  }
+
+  void short_cancel() noexcept override {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (rt_.stream()) cudaStreamSynchronize(rt_.stream());
+    if (rt_.short_slot_ctx() > 0) reset_state(rt_.short_state(), rt_.stream());
+    short_tokens_in_state_.clear();
+    short_session_ = ShortSession{};
   }
 
   ~EngineGenerator() override {
@@ -401,7 +560,7 @@ class EngineGenerator final : public Generator {
   // apart. The vision tower encodes an image when the first chunk that holds some of its tokens is reached
   // (images inside the reused prefix are not encoded again), and the Prefiller writes its rows over the
   // embeddings of its tokens; an image may span chunks.
-  void prefill(std::span<const std::int32_t> ids, std::span<const PromptImage> images, bool use_flash,
+  bool prefill(std::span<const std::int32_t> ids, std::span<const PromptImage> images, bool use_flash,
                GenerateStats& stats) {
     const std::vector<std::int32_t>& prev = tokens_in_state_;
     const std::size_t n = ids.size();
@@ -443,6 +602,7 @@ class EngineGenerator final : public Generator {
     st.length = int(start);  // decode steps advance the state without its host-side length
     if (on_prefill_start) on_prefill_start(int(start), int(n));
     const std::size_t chunk = std::size_t(options_.prefill_chunk);
+    const std::size_t yield_chunk = std::size_t(read_yield_chunk());
     struct Encoded {
       const PromptImage* image;
       DeviceBuffer rows;  // bf16 [>= tokens, HIDDEN]
@@ -459,8 +619,17 @@ class EngineGenerator final : public Generator {
       rt_.vacate_prefill_lend();
       prefiller_.sync_transfer_after_stream(stream);
     }
-    for (std::size_t s = start; s < n; s += chunk) {
-      const int T = int(std::min(chunk, n - s));
+    for (std::size_t s = start; s < n;) {
+      if (is_prefill_cancelled && is_prefill_cancelled()) {
+        if (!encoded.empty()) CUDA_CHECK(cudaStreamSynchronize(stream));
+        forget_state();
+        stats.reused_tokens = int(start);
+        return false;
+      }
+      const bool want_yield = rt_.short_slot_ctx() > 0 && should_yield_prefill && should_yield_prefill();
+      const std::size_t step_chunk = want_yield ? yield_chunk : chunk;
+      const int T = int(std::min(step_chunk, n - s));
+      const auto t_chunk = std::chrono::steady_clock::now();
       for (; next_image < images.size() && std::size_t(images[next_image].pos) < s + std::size_t(T); ++next_image) {
         const PromptImage& image = images[next_image];
         const auto t = std::chrono::steady_clock::now();
@@ -541,6 +710,17 @@ class EngineGenerator final : public Generator {
       if (use_flash)
         flash_->commit(need_flash_chunk ? static_cast<const __nv_bfloat16*>(taps_.p) : nullptr, T, int(s), false,
                        int(n));
+      s = chunk_end;
+      if (s < n && rt_.short_slot_ctx() > 0 && should_yield_prefill && should_yield_prefill() && on_prefill_yield) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        // Any image whose tokens all precede s has already been consumed; release its buffer before yielding.
+        while (!encoded.empty() && std::size_t(encoded.front().image->pos + encoded.front().image->tokens()) <= s) {
+          encoded.pop_front();
+        }
+        on_prefill_yield(seconds_since(t_chunk));
+        rt_.vacate_prefill_lend();
+        prefiller_.sync_transfer_after_stream(stream);
+      }
     }
     if (!encoded.empty()) CUDA_CHECK(cudaStreamSynchronize(stream));  // queued chunks read the rows freed here
     tokens_in_state_.assign(ids.begin(), ids.end());
@@ -549,6 +729,7 @@ class EngineGenerator final : public Generator {
     else if (use_flash)
       checkpoint_ids_.clear();
     stats.reused_tokens = int(start);
+    return true;
   }
 
   // Conversation parking. A parked conversation is a packed copy of a prompt checkpoint (target state |
@@ -734,6 +915,23 @@ class EngineGenerator final : public Generator {
     return *static_cast<const std::int32_t*>(host_token_.data());
   }
 
+  struct ShortSession {
+    std::vector<std::int32_t> prompt, forced, stop_ids;
+    int max_new_tokens = 0;
+    Sampling sampling;
+    head::SamplerRng rng;
+    GenerateStats stats;
+    std::chrono::steady_clock::time_point t_prefill_start;
+    std::chrono::steady_clock::time_point t_decode_start;
+    int prefill_pos = 0;
+    int generated = 0;
+    int next_pos = 0;
+    std::int32_t pending_tok = 0;
+    bool prefill_done = false;
+    bool finished = false;
+    bool active = false;
+  };
+
   RuntimeOptions options_;
   std::unique_ptr<Runtime> runtime_;
   Runtime& rt_;
@@ -744,20 +942,22 @@ class EngineGenerator final : public Generator {
   std::unique_ptr<VisionEncoder> vision_;  // image input (RuntimeOptions::vision)
   ImageEmbedCache image_embed_cache_;      // host RAM LRU cache for encoded vision rows
   DeviceBuffer extra_lend_;                // permanent reclaimed-scratch pool for extra GPU decode experts
-  DeviceBuffer chunk_tokens_, logits_, token_, taps_;
+  DeviceBuffer chunk_tokens_, logits_, short_logits_, token_, taps_;
   PinnedHostBuffer host_token_;
   // prompt checkpoint (save_checkpoint) and the prompt it holds (empty: none)
   std::unique_ptr<PinnedHostBuffer> checkpoint_;
   std::size_t checkpoint_drafter_ = 0, checkpoint_logits_ = 0;  // byte offsets in checkpoint_
   std::vector<std::int32_t> checkpoint_ids_;
   std::vector<std::int32_t> tokens_in_state_;
+  std::vector<std::int32_t> short_tokens_in_state_;
+  ShortSession short_session_;
   std::vector<Parked> parked_;
   std::size_t park_budget_ = 0;  // bytes
   std::uint64_t clock_ = 0;      // last use of a parked conversation
   bool parking_ = false;         // park_live is allocating
   bool host_parking_failed_ = false;
   int release_hook_ = -1;
-  std::mutex mutex_;
+  std::recursive_mutex mutex_;
 };
 
 }  // namespace

@@ -206,6 +206,14 @@ class Runtime {
   void populate_prefill_lend();
   void vacate_prefill_lend();
 
+  // Optional memory-bounded 2nd short slot (Basalt #1083/#992): dedicated State + width-1 Decoder graph sharing
+  // Weights, Ablation, stream_ and width-1 Buffers (time-sliced on the worker thread; never concurrent on GPU).
+  std::size_t short_slot_estimate_bytes(int short_ctx) const;
+  void enable_short_slot(int short_ctx);
+  int short_slot_ctx() const { return short_slot_ctx_; }
+  State& short_state() { return short_state_; }
+  const float* run_short_step();
+
  private:
   struct LendCopy {
     void* dst = nullptr;
@@ -223,6 +231,10 @@ class Runtime {
   Ablation ablation_;
   State state_;
   std::unique_ptr<Decoder> decoder_;
+  int short_slot_ctx_ = 0;
+  State short_state_;
+  std::unique_ptr<Decoder> short_decoder_;
+  cudaGraphExec_t short_graph_ = nullptr;
   DeviceBuffer pos_, token_;
   Buffers buffers_base_;
   std::map<int, Buffers> buffers_;

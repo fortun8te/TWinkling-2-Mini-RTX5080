@@ -216,7 +216,7 @@ std::string ChatServer::metrics_text() const {
   o += fmt::format("ingine_model_info{{model_name=\"{}\",speculative_backend=\"{}\"}} 1\n", label,
                    spec_draft_window_ > 0 ? "dspark" : "none");
   gauge("max_context_tokens", "Context limit (max_model_len).", std::to_string(max_model_len_));
-  gauge("requests_running", "Requests generating now.", std::to_string(st.running ? 1 : 0));
+  gauge("requests_running", "Requests generating now.", std::to_string(st.running_count));
   gauge("requests_waiting", "Requests waiting behind the running one.", std::to_string(st.waiting));
   o += "# HELP ingine_requests_total Requests by outcome.\n# TYPE ingine_requests_total counter\n";
   o += fmt::format("ingine_requests_total{{outcome=\"completed\"}} {}\n", v(c.completed));
@@ -242,6 +242,10 @@ std::string ChatServer::metrics_text() const {
   counter("images_encoded_total", "Images run through the vision tower.", std::to_string(v(c.images_encoded)));
   counter("image_cache_hits_total", "Images served from the host embedding LRU cache.",
           std::to_string(v(c.image_cache_hits)));
+  counter("short_slot_yields_total", "Long-prefill chunk boundaries yielded to the short slot.",
+          std::to_string(v(c.short_slot_yields)));
+  counter("short_slot_requests_total", "Short requests served concurrently on the bounded short slot.",
+          std::to_string(v(c.short_slot_requests)));
   return o;
 }
 

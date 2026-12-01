@@ -74,6 +74,7 @@ class Job {
 struct SchedulerStats {
   int waiting = 0;
   bool running = false;
+  int running_count = 0;
   int max_queue = 0;
 };
 
@@ -86,6 +87,7 @@ struct SchedulerCounters {
   std::atomic<std::uint64_t> completed{0}, cancelled{0}, failed{0}, rejected{0};
   std::atomic<std::uint64_t> ttft_count{0}, ttft_micros{0};
   std::atomic<std::uint64_t> prefill_micros{0}, decode_micros{0};
+  std::atomic<std::uint64_t> short_slot_yields{0}, short_slot_requests{0};
 };
 
 class Scheduler {
@@ -108,18 +110,27 @@ class Scheduler {
   void loop();
   void run(Job& job);
   void count_prompt(const model::GenerateStats& st);
+  bool is_short_eligible(const Job& job) const;
+  bool has_short_work() const;
+  void service_short_slot(double chunk_sec, bool drain_all);
 
   model::Generator& generator_;
   const std::vector<int32_t> stop_list_;
   const std::unordered_set<int32_t> stop_ids_;
   const int max_queue_;
+  const int short_slot_ctx_;
+  const int yield_chunk_;
+  const int yield_share_;
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   std::deque<std::shared_ptr<Job>> waiting_;
   std::shared_ptr<Job> active_;
+  std::shared_ptr<Job> short_active_;
   bool closed_ = false;
   SchedulerCounters counters_;
   bool prefill_counted_ = false;  // on_prefill_start ran for the running job (worker thread only)
+  int short_emitted_ = 0;         // worker thread only
+  bool short_first_ = true;       // worker thread only
   std::thread thread_;
 };
 
