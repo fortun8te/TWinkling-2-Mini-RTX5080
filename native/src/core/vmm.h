@@ -42,7 +42,15 @@ class TieredBuffer {
   // returned to its host pages at any time (demote, no copy: the host pages keep the data). The address never
   // changes, so kernels and CUDA graphs are unaffected; the caller guarantees no kernel or copy touches the chunk
   // while it is remapped (synchronise first). Contents must not change after load (read-only weights).
+  // v4: a chunk is chunk_bytes() (INGINE_TIER_CHUNK_MIB, default 8 MiB, a multiple of the granularity); the last
+  // one may be shorter (chunk_size). Fewer, larger chunks: under WSL2 each driver call is a round trip to the host.
   std::size_t tail_chunks() const noexcept { return chunk_dev_.size(); }
+  std::size_t chunk_bytes() const noexcept { return chunk_; }
+  std::size_t chunk_size(std::size_t i) const noexcept {
+    const std::size_t tail = size_ - dev_, off = i * chunk_;
+    return off >= tail ? 0 : (tail - off < chunk_ ? tail - off : chunk_);
+  }
+  std::size_t promoted_bytes() const noexcept;
   bool chunk_on_device(std::size_t i) const noexcept { return chunk_dev_[i] != 0; }
   std::size_t promoted_chunks() const noexcept { return promoted_; }
   // Copies chunk i to a new VRAM page (on `stream`, waited for) and maps it in place. Throws on failure (the chunk
@@ -53,7 +61,7 @@ class TieredBuffer {
  private:
   void release() noexcept;
   std::uint64_t va_ = 0;
-  std::size_t size_ = 0, dev_ = 0, gran_ = 0, promoted_ = 0;
+  std::size_t size_ = 0, dev_ = 0, gran_ = 0, promoted_ = 0, chunk_ = 0;
   std::uint64_t handles_[2] = {0, 0};
   std::vector<std::uint64_t> chunk_dev_;   // per tail chunk: its VRAM handle (0 = host-backed)
   std::vector<std::uint64_t> chunk_host_;  // per tail chunk: its host pages (kept while promoted)

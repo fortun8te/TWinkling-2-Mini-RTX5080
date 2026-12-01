@@ -120,7 +120,12 @@ TieredBuffer::TieredBuffer(std::size_t bytes, std::size_t device_bytes) {
       // one host allocation and mapping per chunk, so each can later be swapped for a VRAM copy (promote); the
       // driver does not map slices of one host allocation (CUDA_ERROR_NOT_SUPPORTED under WSL2)
       const CUmemAllocationProp p = prop(true);
-      chunk_dev_.assign((size_ - dev_) / g, 0);
+      chunk_ = [g] {
+        const char* e = std::getenv("INGINE_TIER_CHUNK_MIB");
+        const std::size_t mib = std::size_t(std::clamp(e ? std::atoi(e) : 8, 2, 64));
+        return std::max(g, (mib << 20) / g * g);
+      }();
+      chunk_dev_.assign((size_ - dev_ + chunk_ - 1) / chunk_, 0);
       chunk_host_.assign(chunk_dev_.size(), 0);
       // v4: the chunks are created by several threads (each driver call is a round trip to the host under WSL2;
       // ~1,700 chunks x 3 calls made model loading take seconds). INGINE_TIER_THREADS=1 restores the serial loop.
@@ -137,10 +142,10 @@ TieredBuffer::TieredBuffer(std::size_t bytes, std::size_t device_bytes) {
         for (std::size_t i; !failed.load(std::memory_order_relaxed) && (i = next.fetch_add(1)) < n;) {
           try {
             CUmemGenericAllocationHandle h = 0;
-            check(d.mem_create(&h, g, &p, 0), "cuMemCreate (host)");
+            const std::size_t cs = chunk_size(i);
+            check(d.mem_create(&h, cs, &p, 0), "cuMemCreate (host)");
             chunk_host_[i] = h;
-            check(d.map(va + dev_ + i * g, g, 0, h, 0), "cuMemMap (host)");
-            check(d.set_access(va + dev_ + i * g, g, &a, 1), "cuMemSetAccess (host)");
+            check(d.map(va + dev_ + i * chunk_, cs, 0, h, 0), "cuMemMap (host)");
           } catch (const std::exception& ex) {
             std::lock_guard lock(error_mutex);
             if (!failed.exchange(true)) error = ex.what();
@@ -157,6 +162,10 @@ TieredBuffer::TieredBuffer(std::size_t bytes, std::size_t device_bytes) {
       work();
       for (std::thread& t : pool) t.join();
       if (failed) throw std::runtime_error(error);
+      // access for the whole tail in one call (it spans the chunks' mappings); per chunk if the driver refuses
+      if (d.set_access(va + dev_, size_ - dev_, &a, 1) != CUDA_SUCCESS)
+        for (std::size_t i = 0; i < n; ++i)
+          check(d.set_access(va + dev_ + i * chunk_, chunk_size(i), &a, 1), "cuMemSetAccess (host)");
     }
   } catch (...) {
     release();
@@ -168,13 +177,19 @@ void TieredBuffer::promote(std::size_t i, cudaStream_t_ptr stream) {
   if (i >= chunk_dev_.size()) throw std::out_of_range("TieredBuffer::promote: chunk out of range");
   if (chunk_dev_[i]) return;
   const Driver& d = driver();
-  const std::size_t g = gran_;
-  const CUdeviceptr at = va_ + dev_ + i * g;
+  const std::size_t g = chunk_size(i);
+  const CUdeviceptr at = va_ + dev_ + i * chunk_;
   // the copy goes through a scratch address (the chunk's own address keeps its host pages until the swap)
   static std::mutex scratch_mutex;
   static CUdeviceptr scratch = 0;
+  static std::size_t scratch_bytes = 0;
   std::lock_guard lock(scratch_mutex);
-  if (!scratch) check(d.address_reserve(&scratch, g, g, 0, 0), "cuMemAddressReserve (tier scratch)");
+  if (scratch_bytes < g) {
+    if (scratch) d.address_free(scratch, scratch_bytes);
+    scratch = 0;
+    check(d.address_reserve(&scratch, g, gran_, 0, 0), "cuMemAddressReserve (tier scratch)");
+    scratch_bytes = g;
+  }
   const CUmemAllocationProp p = prop(false);
   CUmemGenericAllocationHandle h = 0;
   check(d.mem_create(&h, g, &p, 0), "cuMemCreate (tier)");
@@ -211,8 +226,8 @@ void TieredBuffer::promote(std::size_t i, cudaStream_t_ptr stream) {
 void TieredBuffer::demote(std::size_t i) noexcept {
   if (i >= chunk_dev_.size() || !chunk_dev_[i]) return;
   const Driver& d = driver();
-  const std::size_t g = gran_;
-  const CUdeviceptr at = va_ + dev_ + i * g;
+  const std::size_t g = chunk_size(i);
+  const CUdeviceptr at = va_ + dev_ + i * chunk_;
   const CUmemAccessDesc a = device_access();
   if (d.unmap(at, g) != CUDA_SUCCESS) return;
   d.mem_release(chunk_dev_[i]);
@@ -228,7 +243,7 @@ void TieredBuffer::release() noexcept {
   cudaDeviceSynchronize();
   if (handles_[0]) d.unmap(va_, dev_);
   for (std::size_t i = 0; i < chunk_host_.size(); ++i) {
-    d.unmap(va_ + dev_ + i * gran_, gran_);
+    d.unmap(va_ + dev_ + i * chunk_, chunk_size(i));
     if (chunk_dev_[i]) d.mem_release(chunk_dev_[i]);
     if (chunk_host_[i]) d.mem_release(chunk_host_[i]);
   }
@@ -246,7 +261,7 @@ TieredBuffer::~TieredBuffer() { release(); }
 
 TieredBuffer::TieredBuffer(TieredBuffer&& o) noexcept
     : va_(std::exchange(o.va_, 0)), size_(std::exchange(o.size_, 0)), dev_(std::exchange(o.dev_, 0)),
-      gran_(std::exchange(o.gran_, 0)), promoted_(std::exchange(o.promoted_, 0)),
+      gran_(std::exchange(o.gran_, 0)), promoted_(std::exchange(o.promoted_, 0)), chunk_(std::exchange(o.chunk_, 0)),
       chunk_dev_(std::move(o.chunk_dev_)), chunk_host_(std::move(o.chunk_host_)) {
   handles_[0] = std::exchange(o.handles_[0], 0);
   handles_[1] = std::exchange(o.handles_[1], 0);
@@ -260,6 +275,7 @@ TieredBuffer& TieredBuffer::operator=(TieredBuffer&& o) noexcept {
     dev_ = std::exchange(o.dev_, 0);
     gran_ = std::exchange(o.gran_, 0);
     promoted_ = std::exchange(o.promoted_, 0);
+    chunk_ = std::exchange(o.chunk_, 0);
     chunk_dev_ = std::move(o.chunk_dev_);
     chunk_host_ = std::move(o.chunk_host_);
     o.chunk_dev_.clear();
@@ -355,4 +371,13 @@ GrowableBuffer& GrowableBuffer::operator=(GrowableBuffer&& other) noexcept {
   return *this;
 }
 
+}  // namespace ingine
+
+namespace ingine {
+std::size_t TieredBuffer::promoted_bytes() const noexcept {
+  std::size_t n = 0;
+  for (std::size_t i = 0; i < chunk_dev_.size(); ++i)
+    if (chunk_dev_[i]) n += chunk_size(i);
+  return n;
+}
 }  // namespace ingine

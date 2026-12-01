@@ -733,11 +733,12 @@ void Runtime::setup_tier() {
     TierStep step;
     for (int k = 0; k < 4; ++k) {
       const TieredBuffer& t = weights_.tiered[std::size_t(tl[best].buf[k])];
-      const std::size_t g = TieredBuffer::granularity();
+      const std::size_t ch = t.chunk_bytes();
+      if (ch == 0) continue;
       const std::size_t lo = std::max(std::size_t(e) * tl[best].eb[k], t.device_bytes());
       const std::size_t hi = std::size_t(e + 1) * tl[best].eb[k];
-      for (std::size_t off = lo; off < hi; off = (off / g + 1) * g) {
-        const std::size_t c = (off - t.device_bytes()) / g;
+      for (std::size_t off = lo; off < hi; off = t.device_bytes() + ((off - t.device_bytes()) / ch + 1) * ch) {
+        const std::size_t c = (off - t.device_bytes()) / ch;
         if (c < t.tail_chunks()) step.chunks.emplace_back(tl[best].buf[k], std::uint32_t(c));
       }
     }
@@ -747,20 +748,20 @@ void Runtime::setup_tier() {
 
 std::size_t Runtime::tier_bytes() const {
   std::size_t n = 0;
-  for (const TieredBuffer& t : weights_.tiered) n += t.promoted_chunks() * TieredBuffer::granularity();
+  for (const TieredBuffer& t : weights_.tiered) n += t.promoted_bytes();
   return n;
 }
 
 int Runtime::tier_fill(std::size_t keep_free, int max_steps) {
   if (tier_next_ >= int(tier_steps_.size()) || max_steps <= 0) return 0;
-  const std::size_t g = TieredBuffer::granularity();
   CUDA_CHECK(cudaDeviceSynchronize());
   int done = 0;
   std::size_t free = vram_free_bytes();
   while (done < max_steps && tier_next_ < int(tier_steps_.size())) {
     const TierStep& step = tier_steps_[std::size_t(tier_next_)];
     std::size_t need = 0;
-    for (const auto& [b, c] : step.chunks) need += tier_refs_[std::size_t(b)][c] == 0 ? g : 0;
+    for (const auto& [b, c] : step.chunks)
+      need += tier_refs_[std::size_t(b)][c] == 0 ? weights_.tiered[std::size_t(b)].chunk_size(c) : 0;
     if (free < keep_free + need) break;
     std::size_t k = 0;
     try {
@@ -790,7 +791,6 @@ std::size_t Runtime::tier_release(std::size_t need, std::size_t keep_free) {
   if (tier_next_ == 0) return 0;
   std::size_t free = vram_free_bytes();
   if (free >= need + keep_free) return 0;
-  const std::size_t g = TieredBuffer::granularity();
   CUDA_CHECK(cudaDeviceSynchronize());
   std::size_t released = 0;
   while (tier_next_ > 0 && free + released < need + keep_free) {
@@ -798,7 +798,7 @@ std::size_t Runtime::tier_release(std::size_t need, std::size_t keep_free) {
     for (const auto& [b, c] : step.chunks)
       if (--tier_refs_[std::size_t(b)][c] == 0) {
         weights_.tiered[std::size_t(b)].demote(c);
-        released += g;
+        released += weights_.tiered[std::size_t(b)].chunk_size(c);
       }
   }
   return released;
