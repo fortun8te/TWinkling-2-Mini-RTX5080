@@ -20,6 +20,24 @@ TWinkling is a fork of [ingine](https://github.com/satellitedown/inkling-2-mini-
 
 Same fixtures, seeds and flags in every column. Decode is streamed tok/s on a real coding task with the prompt already in context (recall reaches 315 / 193 / 123 tok/s, tool 380 / 208 / 146 tok/s). First token is a cold prefill of the whole prompt. "Start" is TWinkling `2739a8e`. Every "now" run kept >= 460 MiB free VRAM on WDDM and matched or beat quality: 4/4 at 16K (ALL-128, zero spill), 3/4 at 128K (recall/tool/decode pass; start build scored 2/4 on the same 1536-token fixture), 4/4 code, tool, recall and decode at 256K. [Data and method](benchmarks/rtx5080/long-context/results.json)
 
+## v3 (1 Dec 2026): several chats decoded together
+
+v3 decodes up to `--batch-slots N` chats in one pass (N = 1 to 7, default 4 on the `128k`/`256k` profiles). The first chat keeps DSpark drafting; the others ride along as one extra row each in the same forward pass, so the experts and dense weights they need are read once for all of them. Memory is borrowed, not reserved: the full-attention KV grows with the conversation (`--elastic-kv`), the VRAM it leaves free holds ~500 more experts (2.2 GB), and a batched chat's slot is mapped only while it runs. Before a long prompt needs the room, experts go back to host RAM (no copy) and, if still short, a batched chat is paused and resumed later with an unchanged answer. Free VRAM never goes below `--vram-floor-mib` (450).
+
+Same PC and session, 256K recipe with vision, Quiet mode, v2 against v3 (`--batch-slots 4`). Each chat sends a different prompt at the same moment and gets 256-384 tokens back:
+
+| Chats | v2 total tok/s | v3 total tok/s | v2 first token p95 | v3 first token p95 | v2 tok/J | v3 tok/J |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 (2K prompt) | 138 | **221** | 0.38 s | **0.29 s** | 1.15 | **1.52** |
+| 2 (2K) | 114 | **188** | 3.39 s | **0.60 s** | 1.03 | **1.46** |
+| 3 (2K) | 118 | **218** | 7.24 s | **0.91 s** | 1.05 | **1.60** |
+| 4 (2K) | 108 | **230** | 10.62 s | **1.24 s** | 0.96 | **1.69** |
+| 1 (20K prompt) | 75 | **97** | 2.46 s | **1.98 s** | 0.62 | **0.68** |
+| 2 (20K) | 76 | **93** | 7.35 s | **4.33 s** | 0.59 | **0.65** |
+| 4 (20K) | 76 | **97** | 17.49 s | **9.45 s** | 0.58 | **0.67** |
+
+Total tok/s counts every chat's tokens over the wall time of the whole batch, prefill included. Single chat decode (rbench, six prompts) went from 173 to 244 tok/s, almost all of it from the extra resident experts. Temperature-0 answers of a single chat are identical to v2 (6/6). A batched chat is sampled without drafting; against the drafting chat it differs as much as v2's own draft widths differ from each other (KL 0.0126 vs 0.0122, top-1 94.1% both, 11,886 positions), because 4-bit cached keys and in-pass keys round differently. Long prompts still pass needle recall at 16K, 64K and 128K. A 30-minute soak with four chats, a 64K recall job alongside and random cancels finished 407 chats, cancelled 102, recalled 74/74, with no errors and at least 841 MiB free. A 229K prompt arriving mid-batch paused one batched chat and resumed it afterwards. Up to 7 slots work, but past 4 the total barely grows (4: 232, 7: 243 tok/s), so 4 is the default. Single chat, repeated A/B: decode 172-173 vs 244 tok/s, 39K prefill 5.25 vs 4.35 s.
+
 ## v2 (1 Dec 2026): prefill, a second lane, power modes
 
 Same PC and session, old build (p3, 27 Nov) against v2, 256K recipe with vision:
@@ -44,7 +62,7 @@ Decode against GPU clock (core cap set with `nvidia-smi -lgc`, 250 W limit, boar
 | 2,400 MHz | 181 tok/s | 123 W | 1.08 | 4.9 s |
 | none | 186 tok/s | 147 W | 0.93 | 4.6 s |
 
-Copy-heavy code edit (rename a parameter across a 40-function module, 1,500 tokens out): DSpark accepts 6.9 of 7 drafts per round, 231 tok/s sampled. `--suffix-draft` lowers it to 207 tok/s, so it stays off. A follow-up turn on a 36K-token conversation reuses the whole prefix (35,844 tokens) and answers in 0.46 s. Concurrent decode is still serial: 2-4 simultaneous chats share about 155-173 tok/s.
+Copy-heavy code edit (rename a parameter across a 40-function module, 1,500 tokens out): DSpark accepts 6.9 of 7 drafts per round, 231 tok/s sampled. `--suffix-draft` lowers it to 207 tok/s, so it stays off. A follow-up turn on a 36K-token conversation reuses the whole prefix (35,844 tokens) and answers in 0.46 s. In v2, concurrent decode was still serial: 2-4 simultaneous chats shared about 155-173 tok/s (v3 above fixes this).
 
 ## Decode
 
